@@ -1,10 +1,15 @@
 import { existsSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
 import { loadEnv } from "../alert/email.ts";
-import type { Finding } from "../alert/policy.ts";
+import { buildIncidentReportEmail, type Finding } from "../alert/policy.ts";
 import type { Module, ModuleContext } from "../modules/types.ts";
-import type { Incident } from "../state/correlate.ts";
+import { correlateAlerts, type Incident } from "../state/correlate.ts";
 import { type Alert, getAlerts } from "../state/history-db.ts";
+import {
+	getCorrelatedAlertIds,
+	insertIncident,
+	updateIncident,
+} from "../state/incident-store.ts";
 import {
 	getTriagedAlertIds,
 	insertVerdict,
@@ -553,6 +558,51 @@ export function createTriageModule(
 				};
 				recorder.escalate(alert.id, finding, result.reasoning);
 			}
+		}
+
+		await correlateAndReport(untriaged);
+	}
+
+	/**
+	 * Runs after the per-alert pass above, over the same alert batch (per the design doc:
+	 * piggyback on the existing cycle, no new scheduler). Skips alerts already folded into a
+	 * recorded incident so a restart or next cycle doesn't regenerate/re-send an existing
+	 * report. Only groups of 2+ alerts across 2+ modules produce an incident (correlateAlerts'
+	 * own contract) — a quiet cycle with no cross-module match is a no-op.
+	 */
+	async function correlateAndReport(alerts: Alert[]): Promise<void> {
+		const alreadyCorrelated = getCorrelatedAlertIds(db);
+		const candidates = alerts.filter((a) => !alreadyCorrelated.has(a.id));
+		const incidents = correlateAlerts(candidates, config.agent.intervalMs);
+
+		for (const incident of incidents) {
+			const stored = insertIncident(db, incident);
+			const incidentAlerts = candidates.filter((a) =>
+				incident.alertIds.includes(a.id),
+			);
+
+			let report: string;
+			try {
+				report = await getClient().generateReport(incident, incidentAlerts);
+			} catch (err) {
+				// Same fail-safe contract as per-alert triage: never silently drop a correlated
+				// incident. The error text stands in for the missing report so it's still visible
+				// on the record, same spirit as triage-store's "unreviewed" reasoning field.
+				updateIncident(db, stored.id, {
+					status: "unreviewed",
+					report: err instanceof Error ? err.message : String(err),
+				});
+				continue;
+			}
+
+			updateIncident(db, stored.id, { status: "generated", report });
+
+			const { subject, text, html } = buildIncidentReportEmail(
+				incident,
+				report,
+			);
+			const sent = await recorder.sendReportEmail(subject, text, html);
+			if (sent) updateIncident(db, stored.id, { emailed: true });
 		}
 	}
 

@@ -1,4 +1,5 @@
 import { networkInterfaces } from "node:os";
+import type { Incident } from "../state/correlate.ts";
 import {
 	type HistoryStore,
 	insertAlert,
@@ -128,6 +129,33 @@ export class AlertRecorder {
 		this.schedule();
 	}
 
+	/**
+	 * Sends a standalone email immediately, bypassing the batching/debounce pipeline above —
+	 * used only for the "Investigation Report" email type (one per correlated incident). Unlike
+	 * per-alert findings, incidents aren't bursty, so there's no batching reason to wait or merge
+	 * with the alarm pipeline. Returns whether the send succeeded so the caller can decide
+	 * whether to mark the incident as emailed.
+	 */
+	async sendReportEmail(
+		subject: string,
+		text: string,
+		html?: string,
+	): Promise<boolean> {
+		if (!this.mailer) {
+			console.warn(
+				"[alert] investigation report ready but email is not configured — see startup warning.",
+			);
+			return false;
+		}
+		try {
+			await this.mailer.send(subject, text, html);
+			return true;
+		} catch (err) {
+			console.error("[alert] failed to send investigation report email:", err);
+			return false;
+		}
+	}
+
 	private async flush(): Promise<void> {
 		const batch = this.pending;
 		this.pending = [];
@@ -203,6 +231,24 @@ export class AlertRecorder {
 			console.error("[alert] failed to send alert email:", err);
 		}
 	}
+}
+
+/**
+ * Builds the subject/text/html for the "Investigation Report" email — distinct from the
+ * per-alert alarm emails above so it never reads as just another finding. The report body
+ * itself is AI-generated from alert data (same untrusted-content-adjacent treatment as
+ * per-alert `aiReasoning`), so it goes through escapeHtml() before the HTML version is built.
+ */
+export function buildIncidentReportEmail(
+	incident: Incident,
+	report: string,
+): { subject: string; text: string; html: string } {
+	const subject = `HIDS Investigation Report: ${incident.modules.join(" + ")} (${incident.alertIds.length} alerts)`;
+	const header = `Modules involved: ${incident.modules.join(", ")}\nWindow: ${incident.windowStart} to ${incident.windowEnd}\n\n`;
+	const text = header + report;
+	const headerHtml = `<p><strong>Modules involved:</strong> ${escapeHtml(incident.modules.join(", "))}<br><strong>Window:</strong> ${escapeHtml(incident.windowStart)} to ${escapeHtml(incident.windowEnd)}</p>`;
+	const html = `${headerHtml}<p>${escapeHtml(report).replace(/\n/g, "<br>")}</p>`;
+	return { subject, text, html };
 }
 
 export function safeCreateMailer(

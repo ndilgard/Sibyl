@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Incident } from "../state/correlate.ts";
 import {
 	getAlerts,
 	type HistoryStore,
@@ -9,7 +10,11 @@ import {
 } from "../state/history-db.ts";
 import { addWhitelistRule } from "../state/whitelist-store.ts";
 import type { Mailer } from "./email.ts";
-import { AlertRecorder, type Finding } from "./policy.ts";
+import {
+	AlertRecorder,
+	buildIncidentReportEmail,
+	type Finding,
+} from "./policy.ts";
 
 let db: HistoryStore;
 
@@ -298,5 +303,79 @@ describe("AlertRecorder — HTML email body", () => {
 		// At minimum: header paragraph, detail paragraph, reasoning paragraph, whitelist paragraph.
 		const pCount = (html.match(/<p>/g) ?? []).length;
 		expect(pCount).toBeGreaterThanOrEqual(3);
+	});
+});
+
+function fakeIncident(overrides: Partial<Incident> = {}): Incident {
+	return {
+		id: "incident-1",
+		alertIds: ["a1", "a2"],
+		modules: ["fim", "network"],
+		sharedIdentifier: "exePath:/usr/bin/evil-cron",
+		windowStart: "2026-11-09T12:00:00.000Z",
+		windowEnd: "2026-11-09T12:00:05.000Z",
+		...overrides,
+	};
+}
+
+describe("AlertRecorder.sendReportEmail — standalone investigation report send", () => {
+	test("sends immediately, bypassing the batch/debounce pipeline", async () => {
+		const { mailer, sent } = mockMailer();
+		// A long debounce — if this routed through the batching pipeline, the email would not
+		// have arrived yet when we check.
+		const recorder = new AlertRecorder(db, mailer, 60_000, 0);
+		const ok = await recorder.sendReportEmail(
+			"subj",
+			"text body",
+			"<p>html</p>",
+		);
+		expect(ok).toBe(true);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.subject).toBe("subj");
+		expect(sent[0]!.html).toBe("<p>html</p>");
+	});
+
+	test("returns false and warns when email isn't configured, never throws", async () => {
+		const recorder = new AlertRecorder(db, null, 5, 0);
+		const ok = await recorder.sendReportEmail("subj", "text");
+		expect(ok).toBe(false);
+	});
+
+	test("returns false when the mailer throws, never propagates the error", async () => {
+		const mailer: Mailer = {
+			async send() {
+				throw new Error("SMTP connection refused");
+			},
+		};
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		const ok = await recorder.sendReportEmail("subj", "text");
+		expect(ok).toBe(false);
+	});
+});
+
+describe("buildIncidentReportEmail", () => {
+	test("subject names the modules and alert count", () => {
+		const { subject } = buildIncidentReportEmail(fakeIncident(), "report text");
+		expect(subject).toContain("fim + network");
+		expect(subject).toContain("2 alerts");
+	});
+
+	test("text body includes the header and the full report", () => {
+		const { text } = buildIncidentReportEmail(
+			fakeIncident(),
+			"TIMELINE\n...\n\nNARRATIVE\n...",
+		);
+		expect(text).toContain("Modules involved: fim, network");
+		expect(text).toContain("TIMELINE");
+		expect(text).toContain("NARRATIVE");
+	});
+
+	test("HTML body escapes hostile content in the AI-generated report", () => {
+		const { html } = buildIncidentReportEmail(
+			fakeIncident(),
+			"<script>alert(1)</script>",
+		);
+		expect(html).not.toContain("<script>alert(1)</script>");
+		expect(html).toContain("&lt;script&gt;");
 	});
 });

@@ -12,6 +12,7 @@ import {
 	insertAlert,
 	openHistoryDb,
 } from "../state/history-db.ts";
+import { getCorrelatedAlertIds } from "../state/incident-store.ts";
 import { getVerdictByAlertId } from "../state/triage-store.ts";
 import {
 	buildIncidentUserMessage,
@@ -295,6 +296,153 @@ describe("createTriageModule — scanNow", () => {
 		expect(getVerdictByAlertId(db, alertId)?.reasoning).toContain(
 			"confirmed tampering",
 		);
+	});
+
+	test("a correlated FIM+network pair produces one incident, one report email", async () => {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		insertAlert(db, {
+			module: "fim",
+			severity: "warning",
+			summary: "Watched file modified",
+			detail: { path: "/usr/bin/evil-cron" },
+		});
+		insertAlert(db, {
+			module: "network",
+			severity: "warning",
+			summary: "known process, new destination",
+			detail: { exePath: "/usr/bin/evil-cron", remoteAddress: "203.0.113.5" },
+		});
+
+		const validReport =
+			"TIMELINE\n...\n\nEVIDENCE PER MODULE\n...\n\nNARRATIVE\nLikely tampering, linked by exePath.";
+		const client: TriageClient = {
+			judge: async () => ({
+				verdict: "benign",
+				reasoning: "r",
+				suggestions: "",
+			}),
+			generateReport: async () => validReport,
+		};
+
+		const mod = createTriageModule(
+			{ config: { agent: agentConfig() } as HidsConfig, db, recorder },
+			client,
+		);
+		await mod.scanNow();
+		await Bun.sleep(20);
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.subject).toContain("fim");
+		expect(sent[0]!.subject).toContain("network");
+		expect(sent[0]!.subject).toContain("2 alerts");
+		expect(sent[0]!.body).toContain("Likely tampering");
+		// Both alerts are now recorded as correlated — confirms incident-store persistence, not
+		// just the email side effect.
+		const correlated = getCorrelatedAlertIds(db);
+		expect(correlated.size).toBe(2);
+	});
+
+	test("a lone alert with no cross-module match produces no incident/report email", async () => {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		insertAlert(db, {
+			module: "network",
+			severity: "warning",
+			summary: "known process, new destination",
+			detail: {},
+		});
+
+		const client = fakeClient(async () => ({
+			verdict: "benign",
+			reasoning: "r",
+			suggestions: "",
+		}));
+		const mod = createTriageModule(
+			{ config: { agent: agentConfig() } as HidsConfig, db, recorder },
+			client,
+		);
+		await mod.scanNow();
+		await Bun.sleep(20);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	test("a failed report generation records the incident as unreviewed, never emails", async () => {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		insertAlert(db, {
+			module: "fim",
+			severity: "warning",
+			summary: "Watched file modified",
+			detail: { path: "/usr/bin/evil-cron" },
+		});
+		insertAlert(db, {
+			module: "network",
+			severity: "warning",
+			summary: "known process, new destination",
+			detail: { exePath: "/usr/bin/evil-cron", remoteAddress: "203.0.113.5" },
+		});
+
+		const client: TriageClient = {
+			judge: async () => ({
+				verdict: "benign",
+				reasoning: "r",
+				suggestions: "",
+			}),
+			generateReport: async () => {
+				throw new Error("API request timed out");
+			},
+		};
+		const mod = createTriageModule(
+			{ config: { agent: agentConfig() } as HidsConfig, db, recorder },
+			client,
+		);
+		await mod.scanNow();
+		await Bun.sleep(20);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	test("an already-correlated pair is not re-reported on the next cycle", async () => {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		insertAlert(db, {
+			module: "fim",
+			severity: "warning",
+			summary: "Watched file modified",
+			detail: { path: "/usr/bin/evil-cron" },
+		});
+		insertAlert(db, {
+			module: "network",
+			severity: "warning",
+			summary: "known process, new destination",
+			detail: { exePath: "/usr/bin/evil-cron", remoteAddress: "203.0.113.5" },
+		});
+
+		let reportCalls = 0;
+		const client: TriageClient = {
+			judge: async () => ({
+				verdict: "benign",
+				reasoning: "r",
+				suggestions: "",
+			}),
+			generateReport: async () => {
+				reportCalls++;
+				return "TIMELINE\n...\n\nEVIDENCE PER MODULE\n...\n\nNARRATIVE\n...";
+			},
+		};
+		const mod = createTriageModule(
+			{ config: { agent: agentConfig() } as HidsConfig, db, recorder },
+			client,
+		);
+		await mod.scanNow();
+		await Bun.sleep(20);
+		await mod.scanNow();
+		await Bun.sleep(20);
+
+		expect(reportCalls).toBe(1);
+		expect(sent).toHaveLength(1);
 	});
 
 	test("suppressed alerts are never triaged", async () => {
