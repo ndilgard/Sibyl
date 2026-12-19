@@ -105,6 +105,43 @@ export function listenerKey(l: Listener): string {
 	return `${l.proto}:${l.localAddress}`;
 }
 
+/** Finds a listener by its `listenerKey()` in a fresh `ss -tulnp` re-scan. Pulled out as its own
+ * function so the retry logic in scanNow() is testable without mocking Bun.spawnSync. */
+export function findListenerByKey(
+	listeners: Listener[],
+	key: string,
+): Listener | undefined {
+	return listeners.find((l) => listenerKey(l) === key);
+}
+
+// `ss -p`'s pid resolution is a known race, not just a permissions gap: it walks /proc/*/fd/* at
+// call time to match each socket's inode to a pid, and that per-row match can silently come back
+// empty even for a same-uid, long-running, perfectly normal process — reproduced live on Ixalan
+// 2026-12-19 (`ss -lunp` on Spotify's own 5353/mDNS cluster: 4 of 5 identical rows resolved
+// "spotify", the 5th had a blank process field, same instant, same port, same process). That blank
+// row is indistinguishable by itself from a genuine unattributable listener (the thing this module
+// must treat as ALARMING per policy — see the comment at the alert site below), so a one-shot `ss`
+// read isn't enough evidence either way. A couple of short-delay re-reads resolve the race in the
+// common (benign) case without weakening the "truly unknown stays ALARMING" guarantee: a real
+// hidden listener will still fail to resolve across every retry too.
+const PROCESS_RESOLUTION_RETRIES = 2;
+const PROCESS_RESOLUTION_RETRY_DELAY_MS = 300;
+
+async function resolveListenerProcess(listener: Listener): Promise<Listener> {
+	if (listener.process) return listener; // already resolved, nothing to retry
+	const key = listenerKey(listener);
+	for (let attempt = 0; attempt < PROCESS_RESOLUTION_RETRIES; attempt++) {
+		await Bun.sleep(PROCESS_RESOLUTION_RETRY_DELAY_MS);
+		const retryResult = Bun.spawnSync(["ss", "-tulnp"]);
+		const retried = findListenerByKey(
+			parseListeners(retryResult.stdout.toString()),
+			key,
+		);
+		if (retried?.process) return retried;
+	}
+	return listener; // still unresolved after retries — treat as genuinely unknown
+}
+
 /** `ss -tnp state established` — no Netid column (already tcp-only): RecvQ SendQ Local Peer Process */
 export function parseEstablishedTcp(output: string): OutboundConn[] {
 	const lines = output.split("\n").slice(1);
@@ -196,6 +233,7 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 			const suspicious = checkSuspiciousExePath(
 				exePath,
 				config.process.suspiciousDirs,
+				config.process.deletedBinaryAllowlist,
 			);
 			if (suspicious.suspicious) {
 				const key = `${suspicious.reason}:${pid}:${exePath}`;
@@ -259,11 +297,16 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 		const listeners = parseListeners(listenResult.stdout.toString());
 		let newListeners = 0;
 
-		for (const listener of listeners) {
-			const key = listenerKey(listener);
+		for (const rawListener of listeners) {
+			const key = listenerKey(rawListener);
 			if (!known.has(key)) {
 				known.add(key);
 				newListeners++;
+
+				// A blank process field from `ss` gets a couple of short-delay re-reads before we
+				// trust it as genuinely unattributable — see resolveListenerProcess()'s comment for
+				// why a single `ss` read isn't reliable evidence either way.
+				const listener = await resolveListenerProcess(rawListener);
 
 				// Resolved once per new listener (not just inside the UDP-ephemeral branch below) so
 				// it can also be attached to the alert's `detail` — that's what lets the dashboard's
