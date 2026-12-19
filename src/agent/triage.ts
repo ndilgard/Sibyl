@@ -37,7 +37,7 @@ import {
  * extra email, a false negative costs a missed compromise.
  */
 
-const TRIAGE_SYSTEM_PROMPT = `You are a security analyst reviewing findings from a personal Host Intrusion Detection System (HIDS). You have three tools available — whois_lookup and reverse_dns_lookup (who a public IP is registered to / what hostname it resolves to) and check_package_ownership (whether a file path belongs to an installed system package). Use them whenever they would let you decide from real evidence instead of guessing — that's the whole point of having them. For each finding, decide ALARMING or BENIGN using this judgment, most-trusted-first:
+const TRIAGE_SYSTEM_PROMPT = `You are a security analyst reviewing findings from a personal Host Intrusion Detection System (HIDS). You have five tools available — whois_lookup and reverse_dns_lookup (who a public IP is registered to / what hostname it resolves to), co_hosted_domains_lookup (what other hostnames share that same IP — a hosting company's bare WHOIS org name often isn't informative on its own, but what else is hosted there usually is), check_package_ownership (whether a file path belongs to an installed system package), and inspect_live_system_state (a live snapshot of current listeners and recently-started processes, for when a finding's own detail never resolved to a process). Use them whenever they would let you decide from real evidence instead of guessing — that's the whole point of having them. For each finding, decide ALARMING or BENIGN using this judgment, most-trusted-first:
 
 - auth module, any finding (failed SSH, accepted SSH, failed sudo): always ALARMING. This host doesn't expect remote logins.
 - fim module, tamper-detected finding (a trusted binary's hash changed, or a static watch-path file was modified unexpectedly): always ALARMING. If the finding involves a specific file path, you may use check_package_ownership to see whether that path currently belongs to a legitimate installed package (e.g. reflecting a legitimate reinstall/upgrade) before finalizing your reasoning — but tamper detections stay ALARMING regardless, this only informs your explanation.
@@ -45,10 +45,11 @@ const TRIAGE_SYSTEM_PROMPT = `You are a security analyst reviewing findings from
 - network module — the hardest judgment call:
   - A recognized system/desktop component or browser reaching a destination plausible for its own function, with nothing else off about it, is BENIGN.
   - "Known process contacting a new destination" findings deserve real scrutiny — designed to catch a compromised-but-familiar binary, not a rubber stamp.
-  - Use whois_lookup and/or reverse_dns_lookup before concluding an unfamiliar network destination is illegitimate — reverse DNS is often more immediately readable (e.g. "resolves to googleusercontent.com"), WHOIS gives you the registrant/organization. If the destination still can't be established as legitimate after checking — or a lookup fails — treat that as ALARMING, not BENIGN. The cost of a false positive is one extra email; the cost of a false negative is a missed compromise.
+  - Use whois_lookup and/or reverse_dns_lookup before concluding an unfamiliar network destination is illegitimate — reverse DNS is often more immediately readable (e.g. "resolves to googleusercontent.com"), WHOIS gives you the registrant/organization. If WHOIS only returns a generic hosting company name with nothing else distinguishing, follow up with co_hosted_domains_lookup — what else is hosted on that IP is often far more informative than the hosting company's name alone. If the destination still can't be established as legitimate after checking — or a lookup fails — treat that as ALARMING, not BENIGN. The cost of a false positive is one extra email; the cost of a false negative is a missed compromise.
+  - A listener/connection with no attributable process at all (no pid, no exe path in the finding's own detail): use inspect_live_system_state before giving up — a similar process may be active right now, and its uptime can tell you whether it was plausibly already running when this finding fired. This is corroborating context, not proof — a process starting after the finding fired doesn't explain it, and you should say so explicitly if that's what you see.
 
 Once you have enough information to decide, respond with ONLY a JSON object, no other text, no markdown formatting, no code fences:
-{"verdict": "alarming" or "benign", "reasoning": "a newline-separated list of short bullet points explaining your judgment, each starting with '- ' — one point per distinct piece of evidence (e.g. one line for what a tool result showed, one line for the module's own judgment rule, etc). A single-point judgment is still one bullet, not a paragraph.", "suggestions": "what to look for or check next, or an empty string if there's nothing further to add"}`;
+{"verdict": "alarming" or "benign", "reasoning": "a newline-separated list of short bullet points explaining your judgment, each starting with '- ' — one point per distinct piece of evidence (e.g. one line for what a tool result showed, one line for the module's own judgment rule, etc). A single-point judgment is still one bullet, not a paragraph. Each bullet that follows from a tool call must cite what the tool actually returned (the registrant/org name, the co-hosted hostnames, the resolved hostname, the process and its uptime, etc) — never a vague restatement like 'could not be established as legitimate' with nothing concrete behind it. If a tool genuinely returned nothing useful (empty result, quota error, no match), say that plainly instead of papering over it with a generic line.", "suggestions": "what to look for or check next, or an empty string if there's nothing further to add"}`;
 
 export interface TriageResult {
 	verdict: Extract<Verdict, "alarming" | "benign">;
@@ -138,6 +139,8 @@ export type ToolRunners = Record<
 
 const WHOIS_OUTPUT_MAX_CHARS = 2000;
 const PACKAGE_OWNER_OUTPUT_MAX_CHARS = 500;
+const CO_HOSTED_OUTPUT_MAX_CHARS = 2000;
+const LIVE_STATE_MAX_PROCESS_ROWS = 50;
 
 /** Package managers to try, in order, for a file-ownership lookup. Each entry's args find
  * what package (if any) owns a given path; a nonzero exit means "not found" for that manager,
@@ -218,6 +221,52 @@ export function createSystemToolRunners(): ToolRunners {
 			}
 			return "No installed package owns this path.";
 		},
+
+		/** Reverse-IP lookup via HackerTarget's free API (no key required) — what other hostnames
+		 * resolve to this same IP. Closes a real gap observed 2026-12-19: raw WHOIS on a
+		 * MojoHost-hosted destination only gave the hosting company's name, not what it's actually
+		 * used for; the co-hosted hostname list is what made that finding meaningful. Free-tier
+		 * quota errors come back as plain response text ("API count exceeded..."), not an HTTP
+		 * error — returned as-is rather than thrown, so the model sees the lookup didn't really run
+		 * instead of reading it as "no co-hosted domains found". */
+		async co_hosted_domains_lookup(input): Promise<string> {
+			const ip = input.ip;
+			if (typeof ip !== "string" || !isValidIp(ip)) {
+				throw new Error(
+					`Refusing reverse-IP lookup on non-IP input: ${String(ip)}`,
+				);
+			}
+			const res = await fetch(
+				`https://api.hackertarget.com/reverseiplookup/?q=${ip}`,
+				{ signal: AbortSignal.timeout(10_000) },
+			);
+			const text = (await res.text()).trim();
+			return text.length > CO_HOSTED_OUTPUT_MAX_CHARS
+				? `${text.slice(0, CO_HOSTED_OUTPUT_MAX_CHARS)}\n...(truncated)`
+				: text;
+		},
+
+		/** A live snapshot of what's listening/running right now — for a finding whose own `detail`
+		 * never resolved to a process (e.g. an unattributed listener), this lets the model do what a
+		 * human would: check whether a similar process is active right now and how long it's been
+		 * running, as corroborating (never conclusive — the process could have started since)
+		 * context. `ss -tulnp` mirrors network.ts's own listener scan; `ps --sort=-etime` surfaces
+		 * the most recently started processes first, capped to 50 rows so one long-running host
+		 * doesn't blow the prompt budget. */
+		async inspect_live_system_state(): Promise<string> {
+			const listeners = Bun.spawnSync(["ss", "-tulnp"]).stdout.toString();
+			const psLines = Bun.spawnSync([
+				"ps",
+				"-eo",
+				"pid,etime,comm",
+				"--sort=-etime",
+			])
+				.stdout.toString()
+				.split("\n")
+				.slice(0, LIVE_STATE_MAX_PROCESS_ROWS + 1) // +1 for the header row
+				.join("\n");
+			return `Current listeners (ss -tulnp):\n${listeners}\nRunning processes, most recently started first (ps):\n${psLines}`;
+		},
 	};
 }
 
@@ -263,7 +312,36 @@ const PACKAGE_TOOL = {
 	},
 };
 
-const ALL_TOOLS = [WHOIS_TOOL, DNS_TOOL, PACKAGE_TOOL];
+const COHOSTED_TOOL = {
+	name: "co_hosted_domains_lookup",
+	description:
+		"See what other hostnames/domains resolve to this same IP. Useful for judging a shared-hosting destination — a generic hosting company's WHOIS org name alone doesn't tell you what the IP is actually used for, but the co-hosted hostname list often does.",
+	input_schema: {
+		type: "object" as const,
+		properties: {
+			ip: { type: "string" as const, description: "The IP address to look up" },
+		},
+		required: ["ip"],
+	},
+};
+
+const LIVE_STATE_TOOL = {
+	name: "inspect_live_system_state",
+	description:
+		"Get a live snapshot of what's listening and running on this host right now (current ss -tulnp output plus the most recently started processes). Use this when a finding couldn't be attributed to a process, to check whether a similar process is currently active and how long it's been running — supporting context, not conclusive proof either way.",
+	input_schema: {
+		type: "object" as const,
+		properties: {},
+	},
+};
+
+const ALL_TOOLS = [
+	WHOIS_TOOL,
+	DNS_TOOL,
+	PACKAGE_TOOL,
+	COHOSTED_TOOL,
+	LIVE_STATE_TOOL,
+];
 
 /** Minimal shape of what this module actually reads from an Anthropic API response — deliberately
  * looser than the SDK's own `Message` type so tests can script fake multi-turn responses without
@@ -372,7 +450,7 @@ export async function runTriageConversation(
 		messagesApi,
 		model,
 		TRIAGE_SYSTEM_PROMPT,
-		500,
+		800,
 		tools,
 		[{ role: "user", content: buildUserMessage(alert) }],
 		parseVerdict,

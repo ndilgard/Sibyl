@@ -93,6 +93,22 @@ export function getIncidentById(
 	return matches.at(-1);
 }
 
+/** Dashboard-facing list: one entry per incident id (last record wins, same as getIncidentById),
+ * newest first. Mirrors history-db.ts's getAlerts() shape/limit convention so the web layer can
+ * treat both the same way. */
+export function getIncidents(
+	store: HistoryStore,
+	opts: { limit?: number } = {},
+): IncidentRecord[] {
+	const latestById = new Map<string, IncidentRecord>();
+	for (const record of readAllIncidents(store)) {
+		latestById.set(record.id, record);
+	}
+	const records = [...latestById.values()];
+	records.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+	return records.slice(0, opts.limit ?? 50);
+}
+
 /** The set of alertIds already folded into some recorded incident — callers use this to filter
  * a batch of alerts down to only ones not yet considered for correlation, so re-running
  * correlateAlerts() on every triage cycle doesn't regenerate/re-send an existing incident's

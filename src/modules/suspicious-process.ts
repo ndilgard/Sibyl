@@ -14,10 +14,20 @@ export interface SuspiciousCheck {
  * indicators. Used both when scanning /proc directly (process.ts) and when resolving a PID found
  * via `ss` (network.ts's outbound checks), so the two modules share one definition of "suspicious"
  * instead of drifting apart.
+ *
+ * `deletedBinaryAllowlist` is an exact-path escape hatch for the single noisiest false-positive
+ * pattern: a package manager (pacman) replaces a system/session binary on disk while the old
+ * process keeps running from the now-unlinked inode (ibus, gdm, pipewire, at-spi, etc. — none of
+ * these ever exit on their own, so they ride out every update). That's routine Arch churn, not
+ * tampering — FIM's own "Trusted process binary changed" finding already captures the hash change
+ * for anything FIM tracks, so this isn't a loss of signal, just a dedup of a second, noisier alert
+ * for the same benign event. Matched on the full resolved path (never a basename) so a malicious
+ * binary dropped at a different path under the same name still flags normally.
  */
 export function checkSuspiciousExePath(
 	exePath: string,
 	suspiciousDirs: string[],
+	deletedBinaryAllowlist: string[] = [],
 ): SuspiciousCheck {
 	const deleted = exePath.endsWith(" (deleted)");
 	const resolvedExePath = deleted
@@ -25,6 +35,9 @@ export function checkSuspiciousExePath(
 		: exePath;
 
 	if (deleted) {
+		if (deletedBinaryAllowlist.includes(resolvedExePath)) {
+			return { suspicious: false, reason: null, resolvedExePath };
+		}
 		return { suspicious: true, reason: "deleted", resolvedExePath };
 	}
 	if (suspiciousDirs.some((dir) => resolvedExePath.startsWith(dir))) {

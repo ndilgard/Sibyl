@@ -357,7 +357,8 @@ describe("buildIncidentReportEmail", () => {
 	test("subject names the modules and alert count", () => {
 		const { subject } = buildIncidentReportEmail(fakeIncident(), "report text");
 		expect(subject).toContain("fim + network");
-		expect(subject).toContain("2 alerts");
+		expect(subject).toContain("2 related alerts");
+		expect(subject).toContain("Correlation Report");
 	});
 
 	test("text body includes the header and the full report", () => {

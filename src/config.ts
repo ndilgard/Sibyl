@@ -12,7 +12,14 @@ export interface HidsConfig {
 		debounceMs: number;
 		watchTrustedProcessBinaries: boolean;
 	};
-	process: { pollIntervalMs: number; suspiciousDirs: string[] };
+	process: {
+		pollIntervalMs: number;
+		suspiciousDirs: string[];
+		/** Exact exe paths exempted from "deleted" findings — known-benign system/session
+		 * binaries that a package update routinely replaces on disk while the old process keeps
+		 * running. See checkSuspiciousExePath's doc comment for why this is safe. */
+		deletedBinaryAllowlist: string[];
+	};
 	auth: { reconnectBackoffMs: number };
 	network: {
 		pollIntervalMs: number;
@@ -65,6 +72,33 @@ function expandHome(path: string): string {
 export function applyConfigDefaults(raw: HidsConfig): HidsConfig {
 	raw.network.alertOnUdp ??= false; // default off — UDP "listeners" are mostly ephemeral app noise (WebRTC/QUIC/DNS)
 	raw.fim.watchTrustedProcessBinaries ??= true;
+	raw.process.deletedBinaryAllowlist ??= [
+		// GNOME session/input helpers — long-lived, never self-restart, so they ride out every
+		// pacman update holding the old (deleted) binary until the next logout/login.
+		"/usr/bin/gdm",
+		"/usr/lib/gdm-session-worker",
+		"/usr/lib/gdm-wayland-session",
+		"/usr/lib/at-spi-bus-launcher",
+		"/usr/lib/at-spi2-registryd",
+		"/usr/bin/gjs-console",
+		"/usr/bin/ibus-daemon",
+		"/usr/lib/ibus/ibus-dconf",
+		"/usr/lib/ibus/ibus-extension-gtk3",
+		"/usr/lib/ibus/ibus-portal",
+		"/usr/lib/ibus/ibus-engine-simple",
+		"/usr/lib/ibus/ibus-x11",
+		"/usr/bin/pipewire",
+		"/usr/bin/easyeffects",
+		"/usr/lib/firefox/crashhelper",
+		"/usr/lib/glycin-loaders/2+/glycin-image-rs",
+		"/usr/bin/cupsd",
+		// GNOME Shell itself can't hot-swap while a session is running (no logout/login since the
+		// 2026-12-02 package update), so the live process rides out the update from its deleted
+		// inode exactly like the helpers above — confirmed benign via check_package_ownership in
+		// incident-1796408989945-891694-2 (2026-12-04).
+		"/usr/bin/gnome-shell",
+		"/usr/lib/mutter-x11-frames",
+	];
 	raw.heartbeat ??= { enabled: false, url: "", intervalMs: 120000 };
 	raw.agent ??= {
 		enabled: false,

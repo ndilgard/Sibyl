@@ -335,7 +335,7 @@ describe("createTriageModule — scanNow", () => {
 		expect(sent).toHaveLength(1);
 		expect(sent[0]!.subject).toContain("fim");
 		expect(sent[0]!.subject).toContain("network");
-		expect(sent[0]!.subject).toContain("2 alerts");
+		expect(sent[0]!.subject).toContain("2 related alerts");
 		expect(sent[0]!.body).toContain("Likely tampering");
 		// Both alerts are now recorded as correlated — confirms incident-store persistence, not
 		// just the email side effect.
@@ -580,6 +580,82 @@ describe("runTriageConversation", () => {
 		// The second API call's message history must include the tool result so the model
 		// actually sees what the lookup returned.
 		expect(JSON.stringify(capturedMessages)).toContain("Frantech Solutions");
+	});
+
+	test("one co_hosted_domains_lookup round-trip, then a final verdict", async () => {
+		let call = 0;
+		let capturedMessages: unknown;
+		const messagesApi: MessagesLike = {
+			create: async (params) => {
+				call++;
+				if (call === 1) {
+					return toolUseResponse("tool-1", "co_hosted_domains_lookup", {
+						ip: "64.59.126.209",
+					});
+				}
+				capturedMessages = (params as { messages: unknown }).messages;
+				return textResponse({
+					verdict: "alarming",
+					reasoning:
+						"co-hosted domains lookup returned mostly adult-themed hostnames on this IP, not a recognizable browser/CDN service",
+					suggestions: "",
+				});
+			},
+		};
+		let lookedUp = "";
+		const tools: ToolRunners = {
+			co_hosted_domains_lookup: async (input) => {
+				lookedUp = input.ip as string;
+				return "example-adult-site-1.com\nexample-adult-site-2.com";
+			},
+		};
+
+		const result = await runTriageConversation(
+			messagesApi,
+			"claude-sonnet-5",
+			tools,
+			fakeAlert(),
+		);
+
+		expect(lookedUp).toBe("64.59.126.209");
+		expect(result.verdict).toBe("alarming");
+		expect(JSON.stringify(capturedMessages)).toContain(
+			"example-adult-site-1.com",
+		);
+	});
+
+	test("one inspect_live_system_state round-trip, then a final verdict", async () => {
+		let call = 0;
+		let capturedMessages: unknown;
+		const messagesApi: MessagesLike = {
+			create: async (params) => {
+				call++;
+				if (call === 1) {
+					return toolUseResponse("tool-1", "inspect_live_system_state", {});
+				}
+				capturedMessages = (params as { messages: unknown }).messages;
+				return textResponse({
+					verdict: "benign",
+					reasoning:
+						"live system state shows spotify currently holding several similar ephemeral UDP ports, running for 14+ hours, consistent with the unattributed finding",
+					suggestions: "",
+				});
+			},
+		};
+		const tools: ToolRunners = {
+			inspect_live_system_state: async () =>
+				'Current listeners (ss -tulnp):\nudp 0.0.0.0:50112 users:(("spotify",pid=1,fd=1))\nRunning processes, most recently started first (ps):\n  1 14:19:03 spotify',
+		};
+
+		const result = await runTriageConversation(
+			messagesApi,
+			"claude-sonnet-5",
+			tools,
+			fakeAlert(),
+		);
+
+		expect(result.verdict).toBe("benign");
+		expect(JSON.stringify(capturedMessages)).toContain("spotify");
 	});
 
 	test("a failed tool call doesn't crash the conversation — result fed back as an error", async () => {
@@ -990,5 +1066,19 @@ describe("createSystemToolRunners", () => {
 			path: "/tmp/definitely-not-a-real-package-path-xyz123",
 		});
 		expect(result).toContain("No installed package");
+	});
+
+	test("co_hosted_domains_lookup rejects a non-IP input without fetching", async () => {
+		const runners = createSystemToolRunners();
+		await expect(
+			runners.co_hosted_domains_lookup?.({ ip: "not-an-ip" }),
+		).rejects.toThrow();
+	});
+
+	test("inspect_live_system_state returns real ss/ps output", async () => {
+		const runners = createSystemToolRunners();
+		const result = await runners.inspect_live_system_state?.({});
+		expect(result).toContain("Current listeners");
+		expect(result).toContain("Running processes");
 	});
 });

@@ -16,7 +16,11 @@ function baseConfig(overrides: Partial<HidsConfig> = {}): HidsConfig {
 			debounceMs: 2000,
 			watchTrustedProcessBinaries: undefined as unknown as boolean,
 		},
-		process: { pollIntervalMs: 10000, suspiciousDirs: ["/tmp"] },
+		process: {
+			pollIntervalMs: 10000,
+			suspiciousDirs: ["/tmp"],
+			deletedBinaryAllowlist: [],
+		},
 		auth: { reconnectBackoffMs: 5000 },
 		network: {
 			pollIntervalMs: 30000,

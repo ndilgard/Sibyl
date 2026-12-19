@@ -134,6 +134,37 @@
   }
   .filter-bar input { min-width: 220px; }
   .filter-hint { font-size: 0.75rem; color: var(--muted); align-self: center; }
+  .incident { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 0.75rem; overflow: hidden; }
+  .incident summary {
+    padding: 0.6rem 0.9rem;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    gap: 0.75rem;
+    align-items: baseline;
+    flex-wrap: wrap;
+    font-size: 0.9rem;
+  }
+  .incident summary::-webkit-details-marker { display: none; }
+  .incident summary::before { content: "▸"; font-size: 0.75rem; color: var(--muted); }
+  /* biome-ignore lint/style/noDescendingSpecificity: unrelated to the details.section[open] rule above — different component, same open/closed-arrow pattern */
+  .incident[open] summary::before { content: "▾"; }
+  .inc-modules { font-weight: 600; }
+  .inc-count { color: var(--muted); }
+  .inc-status { margin-left: auto; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.03em; }
+  .inc-status.generated { color: var(--ok); }
+  .inc-status.pending { color: var(--warn); }
+  .inc-status.unreviewed { color: var(--crit); }
+  .inc-emailed { font-size: 0.75rem; color: var(--muted); }
+  .incident .report {
+    padding: 0 0.9rem 0.9rem;
+    white-space: pre-wrap;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    border-top: 1px solid var(--border);
+    margin-top: -1px;
+    padding-top: 0.75rem;
+  }
 </style>
 </head>
 <body>
@@ -170,6 +201,11 @@
     </label>
     <span class="filter-hint">Applies to Recent Alerts &amp; Suppressed Events below</span>
   </div>
+
+  <details class="section" open>
+    <summary>Correlation Reports</summary>
+    <div id="incidents"></div>
+  </details>
 
   <details class="section" open>
     <summary>Recent Alerts</summary>
@@ -341,13 +377,14 @@ async function removeRule(id) {
 }
 
 async function refresh() {
-  const [status, alerts, remote, liveness, whitelist, suppressed] = await Promise.all([
+  const [status, alerts, remote, liveness, whitelist, suppressed, incidents] = await Promise.all([
     fetch('/api/status').then(r => r.json()),
     fetch('/api/alerts?limit=50').then(r => r.json()),
     fetch('/api/heartbeat-remote').then(r => r.json()),
     fetch('/api/liveness').then(r => r.json()),
     fetch('/api/whitelist').then(r => r.json()),
     fetch('/api/alerts?suppressed=true&limit=100').then(r => r.json()),
+    fetch('/api/incidents?limit=50').then(r => r.json()),
   ]);
   alertsById = new Map(alerts.map(a => [a.id, a]));
   suppressedById = new Map(suppressed.map(a => [a.id, a]));
@@ -409,6 +446,7 @@ async function refresh() {
   `).join('') || '<div class="empty">No scans recorded yet.</div>';
 
   renderAlertsTable();
+  renderIncidents(incidents);
 
   const whitelistDiv = document.getElementById('whitelist');
   if (whitelist.length === 0) {
@@ -475,6 +513,36 @@ function renderAlertsTable() {
       </tbody>
     </table>
   `;
+}
+
+// Same narrative shown in the "HIDS Correlation Report" email — this is the dashboard mirror
+// of that content, read straight from incidents.jsonl via /api/incidents.
+function renderIncidents(incidents) {
+  const div = document.getElementById('incidents');
+  if (incidents.length === 0) {
+    div.innerHTML = '<div class="empty">No correlated incidents recorded yet.</div>';
+    return;
+  }
+  div.innerHTML = incidents.map(inc => {
+    const statusLabel = inc.status === 'generated' ? 'Report ready'
+      : inc.status === 'unreviewed' ? 'Needs review (report generation failed)'
+      : 'Pending report';
+    const reportBody = inc.report
+      ? escapeHtml(inc.report).replace(/\n/g, '<br>')
+      : '<span class="empty">No report text yet.</span>';
+    return `
+      <details class="incident">
+        <summary>
+          <span class="inc-modules">${inc.modules.map(escapeHtml).join(' + ')}</span>
+          <span class="inc-count">${inc.alertIds.length} alert(s)</span>
+          <span>${new Date(inc.windowStart).toLocaleString()} – ${new Date(inc.windowEnd).toLocaleTimeString()}</span>
+          <span class="inc-emailed">${inc.emailed ? 'emailed' : 'not yet emailed'}</span>
+          <span class="inc-status ${inc.status}">${statusLabel}</span>
+        </summary>
+        <div class="report">${reportBody}</div>
+      </details>
+    `;
+  }).join('');
 }
 
 function renderSuppressedTable() {

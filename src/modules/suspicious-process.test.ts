@@ -68,6 +68,47 @@ describe("checkSuspiciousExePath", () => {
 		const result = checkSuspiciousExePath("/tmp/payload", []);
 		expect(result.suspicious).toBe(false);
 	});
+
+	test("does not flag a deleted binary on the deletedBinaryAllowlist", () => {
+		const result = checkSuspiciousExePath(
+			"/usr/bin/pipewire (deleted)",
+			suspiciousDirs,
+			["/usr/bin/pipewire"],
+		);
+		expect(result).toEqual({
+			suspicious: false,
+			reason: null,
+			resolvedExePath: "/usr/bin/pipewire",
+		});
+	});
+
+	test("still flags a deleted binary not on the allowlist, even with one configured", () => {
+		const result = checkSuspiciousExePath(
+			"/usr/bin/bun (deleted)",
+			suspiciousDirs,
+			["/usr/bin/pipewire"],
+		);
+		expect(result.suspicious).toBe(true);
+		expect(result.reason).toBe("deleted");
+	});
+
+	test("matches the allowlist on the full resolved path, not a basename", () => {
+		const result = checkSuspiciousExePath(
+			"/tmp/pipewire (deleted)",
+			suspiciousDirs,
+			["/usr/bin/pipewire"],
+		);
+		expect(result.suspicious).toBe(true);
+		expect(result.reason).toBe("deleted");
+	});
+
+	test("defaults to an empty allowlist when omitted (back-compat)", () => {
+		const result = checkSuspiciousExePath(
+			"/usr/bin/pipewire (deleted)",
+			suspiciousDirs,
+		);
+		expect(result.suspicious).toBe(true);
+	});
 });
 
 describe("hashSuspiciousBinary", () => {

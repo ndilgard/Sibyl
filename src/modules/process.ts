@@ -74,6 +74,7 @@ export function createProcessModule(ctx: ModuleContext): Module {
 			const check = checkSuspiciousExePath(
 				checkInput,
 				config.process.suspiciousDirs,
+				config.process.deletedBinaryAllowlist,
 			);
 
 			if (check.reason === "deleted") {

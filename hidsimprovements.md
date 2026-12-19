@@ -88,6 +88,17 @@ crossed an alert threshold on their own — the "go looking" complement to "wait
 trip." Bigger lift than 6 or 7 since it needs a baseline/history store to query against rather
 than reacting to a single event; lower priority until the reactive path is mature.
 
+**Open design question, not yet decided:** how the agent judges "anomaly" once the history store
+exists. Two options, not both at once:
+- **LLM-judged** (same pattern as today's event-triggered triage, just run on a schedule instead)
+  — smaller lift, reuses existing tooling/fail-safe contract.
+- **Statistical anomaly scoring** (baseline normal behavior, flag deviation via z-scores/clustering
+  on process/network features) — bigger lift, needs feature engineering and tuning, and risks the
+  same false-positive spiral the rule-based modules already fight if not tuned carefully.
+
+Start with LLM-judged when this item's turn comes. Only add statistical scoring later if LLM-judged
+proves too noisy or misses things a human would catch — don't build both up front.
+
 ## 9. Whitelist prefix matching — SCOPED
 
 `whitelist-store.ts` only does exact-value matching, which breaks for any whitelisted identifier

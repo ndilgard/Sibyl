@@ -9,6 +9,7 @@ import {
 	type HistoryStore,
 	type ScanStatus,
 } from "../state/history-db.ts";
+import { getIncidents } from "../state/incident-store.ts";
 import {
 	addWhitelistRule,
 	defaultWhitelistField,
@@ -204,6 +205,13 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 						limit: limit ? Number(limit) : undefined,
 						suppressed: suppressed === null ? undefined : suppressed === "true",
 					}),
+				);
+			}
+
+			if (url.pathname === "/api/incidents") {
+				const limit = url.searchParams.get("limit");
+				return Response.json(
+					getIncidents(db, { limit: limit ? Number(limit) : undefined }),
 				);
 			}
 
