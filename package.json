@@ -18,9 +18,9 @@
     "nodemailer": "^10.5.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.6",
+    "@biomejs/biome": "^2.6.11",
     "@types/bun": "latest",
     "@types/nodemailer": "^8.0.2",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
