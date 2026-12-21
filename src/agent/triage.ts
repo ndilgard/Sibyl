@@ -1,0 +1,697 @@
+import { existsSync } from "node:fs";
+import Anthropic from "@anthropic-ai/sdk";
+import { loadEnv } from "../alert/email.ts";
+import { buildIncidentReportEmail, type Finding } from "../alert/policy.ts";
+import type { Module, ModuleContext } from "../modules/types.ts";
+import { correlateAlerts, type Incident } from "../state/correlate.ts";
+import { type Alert, getAlerts } from "../state/history-db.ts";
+import {
+	getCorrelatedAlertIds,
+	insertIncident,
+	updateIncident,
+} from "../state/incident-store.ts";
+import {
+	getTriagedAlertIds,
+	insertVerdict,
+	type Verdict,
+} from "../state/triage-store.ts";
+
+/**
+ * The AI triage layer: reviews warning/info findings that AlertRecorder never emails (see
+ * src/alert/policy.ts's severity gate), applies the same judgment framework the archived
+ * hids-emails skill used (archive/hids-alert-triage-archived-20260805.md), and escalates
+ * genuinely alarming ones to email. Critical findings are also reviewed, but only for
+ * dashboard-visible reasoning — they're already emailed instantly by record()/flush(), and this
+ * module must never touch that path (async design, confirmed 2026-08-23).
+ *
+ * Has three real tools available (added 2026-08-23): whois_lookup and reverse_dns_lookup, for
+ * checking who/what a public IP resolves to before judging a network finding, and
+ * check_package_ownership, for checking whether a suspicious file path belongs to an installed
+ * system package before judging a process/fim finding. The model decides when to use each; the
+ * *tool-execution* layer (createSystemToolRunners below), not the model's judgment, enforces that
+ * inputs actually look like what they claim to be (a real IP, a plausible absolute path) before
+ * anything reaches a shell-out process — this matters because alert `detail` fields (and therefore
+ * what the model sees) can contain attacker-influenced content, the same prompt-injection surface
+ * documented in the SX-AIE plan's Phase 2. Uncertainty that survives a lookup (or a failed lookup)
+ * is still explicitly biased toward ALARMING in the prompt below — a false positive costs one
+ * extra email, a false negative costs a missed compromise.
+ */
+
+const TRIAGE_SYSTEM_PROMPT = `You are a security analyst reviewing findings from a personal Host Intrusion Detection System (HIDS). You have five tools available — whois_lookup and reverse_dns_lookup (who a public IP is registered to / what hostname it resolves to), co_hosted_domains_lookup (what other hostnames share that same IP — a hosting company's bare WHOIS org name often isn't informative on its own, but what else is hosted there usually is), check_package_ownership (whether a file path belongs to an installed system package), and inspect_live_system_state (a live snapshot of current listeners and recently-started processes, for when a finding's own detail never resolved to a process). Use them whenever they would let you decide from real evidence instead of guessing — that's the whole point of having them. For each finding, decide ALARMING or BENIGN using this judgment, most-trusted-first:
+
+- auth module, any finding (failed SSH, accepted SSH, failed sudo): always ALARMING. This host doesn't expect remote logins.
+- fim module, tamper-detected finding (a trusted binary's hash changed, or a static watch-path file was modified unexpectedly): always ALARMING. If the finding involves a specific file path, you may use check_package_ownership to see whether that path currently belongs to a legitimate installed package (e.g. reflecting a legitimate reinstall/upgrade) before finalizing your reasoning — but tamper detections stay ALARMING regardless, this only informs your explanation.
+- process module (new process from /tmp, /dev/shm, /var/tmp, or a deleted-on-disk binary): default ALARMING unless the finding's own detail concretely explains it. Use check_package_ownership on the binary's path if you have one — a path owned by a legitimate installed package is a strong signal toward BENIGN; a path owned by no package strengthens ALARMING. If you can't verify it concretely, it's ALARMING, not benign-by-assumption.
+- network module — the hardest judgment call:
+  - A recognized system/desktop component or browser reaching a destination plausible for its own function, with nothing else off about it, is BENIGN.
+  - "Known process contacting a new destination" findings deserve real scrutiny — designed to catch a compromised-but-familiar binary, not a rubber stamp.
+  - Use whois_lookup and/or reverse_dns_lookup before concluding an unfamiliar network destination is illegitimate — reverse DNS is often more immediately readable (e.g. "resolves to googleusercontent.com"), WHOIS gives you the registrant/organization. If WHOIS only returns a generic hosting company name with nothing else distinguishing, follow up with co_hosted_domains_lookup — what else is hosted on that IP is often far more informative than the hosting company's name alone. If the destination still can't be established as legitimate after checking — or a lookup fails — treat that as ALARMING, not BENIGN. The cost of a false positive is one extra email; the cost of a false negative is a missed compromise.
+  - A listener/connection with no attributable process at all (no pid, no exe path in the finding's own detail): use inspect_live_system_state before giving up — a similar process may be active right now, and its uptime can tell you whether it was plausibly already running when this finding fired. This is corroborating context, not proof — a process starting after the finding fired doesn't explain it, and you should say so explicitly if that's what you see.
+
+Once you have enough information to decide, respond with ONLY a JSON object, no other text, no markdown formatting, no code fences:
+{"verdict": "alarming" or "benign", "reasoning": "a newline-separated list of short bullet points explaining your judgment, each starting with '- ' — one point per distinct piece of evidence (e.g. one line for what a tool result showed, one line for the module's own judgment rule, etc). A single-point judgment is still one bullet, not a paragraph. Each bullet that follows from a tool call must cite what the tool actually returned (the registrant/org name, the co-hosted hostnames, the resolved hostname, the process and its uptime, etc) — never a vague restatement like 'could not be established as legitimate' with nothing concrete behind it. If a tool genuinely returned nothing useful (empty result, quota error, no match), say that plainly instead of papering over it with a generic line.", "suggestions": "what to look for or check next, or an empty string if there's nothing further to add"}`;
+
+export interface TriageResult {
+	verdict: Extract<Verdict, "alarming" | "benign">;
+	reasoning: string;
+	suggestions: string;
+}
+
+export interface TriageClient {
+	judge(alert: Alert): Promise<TriageResult>;
+	generateReport(incident: Incident, alerts: Alert[]): Promise<string>;
+}
+
+export function buildUserMessage(alert: Alert): string {
+	return [
+		`Module: ${alert.module}`,
+		`Severity: ${alert.severity}`,
+		`Summary: ${alert.summary}`,
+		`Detail: ${JSON.stringify(alert.detail)}`,
+	].join("\n");
+}
+
+/** Strips optional markdown code fences (models sometimes wrap JSON in ```json...``` despite
+ * instructions not to) before parsing, and validates the resulting shape strictly — any
+ * deviation returns null, which the caller treats as a fail-safe "unreviewed" verdict rather
+ * than guessing at a partial/malformed response. */
+export function parseVerdict(raw: string): TriageResult | null {
+	const stripped = raw
+		.trim()
+		.replace(/^```(?:json)?\n?/, "")
+		.replace(/\n?```$/, "");
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(stripped);
+	} catch {
+		return null;
+	}
+
+	if (typeof parsed !== "object" || parsed === null) return null;
+	const { verdict, reasoning, suggestions } = parsed as Record<string, unknown>;
+
+	if (verdict !== "alarming" && verdict !== "benign") return null;
+	if (typeof reasoning !== "string" || reasoning.length === 0) return null;
+
+	return {
+		verdict,
+		reasoning,
+		suggestions: typeof suggestions === "string" ? suggestions : "",
+	};
+}
+
+/** Basic IPv4/IPv6 shape validation — this is the real security boundary, not a formality. Called
+ * before any string reaches `Bun.spawnSync(["whois", ip])`; rejects hostnames, shell-metacharacter-
+ * bearing strings, and anything else that isn't a plausible IP, regardless of how the model arrived
+ * at that string. */
+export function isValidIp(s: string): boolean {
+	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+	const v4Match = s.match(ipv4);
+	if (v4Match) {
+		return v4Match.slice(1, 5).every((octet) => Number(octet) <= 255);
+	}
+	// Simplified IPv6: hex groups and ":" only, at least one "::" or enough groups — good enough
+	// to reject non-IP input without implementing the full RFC 4291 compression grammar.
+	const ipv6 = /^[0-9a-fA-F:]+$/;
+	return ipv6.test(s) && s.includes(":") && s.length >= 3;
+}
+
+/** Sanity check before a path reaches `Bun.spawnSync(["dpkg", "-S", path])` — not primarily a
+ * shell-injection concern (args array, not a shell string, is already immune to that), but bounds
+ * length and requires an absolute path so the tool does only what it's for. Rejects null bytes
+ * outright, since those are never valid in a real filesystem path and Bun.spawnSync (like Node)
+ * throws on them anyway — better to fail with a clear "invalid tool input" than a cryptic runtime
+ * error deeper in the call stack. */
+export function isPlausiblePath(s: string): boolean {
+	if (s.length === 0 || s.length > 4096) return false;
+	if (s.includes("\0")) return false;
+	return s.startsWith("/");
+}
+
+/** A tool runner receives the model's raw tool-call input and returns the text to feed back into
+ * the conversation. Each runner owns its own input validation — the loop below never inspects
+ * `input` itself, it only dispatches by tool name. */
+export type ToolRunners = Record<
+	string,
+	(input: Record<string, unknown>) => Promise<string>
+>;
+
+const WHOIS_OUTPUT_MAX_CHARS = 2000;
+const PACKAGE_OWNER_OUTPUT_MAX_CHARS = 500;
+const CO_HOSTED_OUTPUT_MAX_CHARS = 2000;
+const LIVE_STATE_MAX_PROCESS_ROWS = 50;
+
+/** Package managers to try, in order, for a file-ownership lookup. Each entry's args find
+ * what package (if any) owns a given path; a nonzero exit means "not found" for that manager,
+ * not an error, so the next one is tried. Covers Debian/Ubuntu (dpkg), Arch (pacman), and
+ * Fedora/RHEL (rpm) so this works in CI (ubuntu) and locally regardless of distro. */
+const PACKAGE_OWNER_QUERIES: ReadonlyArray<{
+	cmd: string;
+	args: (path: string) => string[];
+}> = [
+	{ cmd: "dpkg", args: (path) => ["-S", path] },
+	{ cmd: "pacman", args: (path) => ["-Qo", path] },
+	{ cmd: "rpm", args: (path) => ["-qf", path] },
+];
+
+/** The real, system-calling implementations — shells out to `whois`/`dpkg` (matching the existing
+ * codebase convention of shelling out to system tools, e.g. `network.ts`'s `ss`, `auth.ts`'s
+ * `journalctl`) and uses Node's built-in `dns` module for reverse lookups (no subprocess needed).
+ * Kept separate from `runTriageConversation`'s dispatch loop so tests can inject fakes instead. */
+export function createSystemToolRunners(): ToolRunners {
+	return {
+		async whois_lookup(input): Promise<string> {
+			const ip = input.ip;
+			if (typeof ip !== "string" || !isValidIp(ip)) {
+				throw new Error(`Refusing WHOIS lookup on non-IP input: ${String(ip)}`);
+			}
+			const result = Bun.spawnSync(["whois", ip], { timeout: 10_000 });
+			const output = result.stdout.toString();
+			return output.length > WHOIS_OUTPUT_MAX_CHARS
+				? `${output.slice(0, WHOIS_OUTPUT_MAX_CHARS)}\n...(truncated)`
+				: output;
+		},
+
+		async reverse_dns_lookup(input): Promise<string> {
+			const ip = input.ip;
+			if (typeof ip !== "string" || !isValidIp(ip)) {
+				throw new Error(
+					`Refusing reverse DNS lookup on non-IP input: ${String(ip)}`,
+				);
+			}
+			const dns = await import("node:dns");
+			try {
+				const hostnames = await dns.promises.reverse(ip);
+				return hostnames.length > 0
+					? hostnames.join(", ")
+					: "No PTR record found for this IP.";
+			} catch (err) {
+				const code = (err as { code?: string } | undefined)?.code;
+				if (code === "ENOTFOUND" || code === "ENODATA") {
+					return "No PTR record found for this IP (no reverse DNS entry).";
+				}
+				throw err;
+			}
+		},
+
+		async check_package_ownership(input): Promise<string> {
+			const path = input.path;
+			if (typeof path !== "string" || !isPlausiblePath(path)) {
+				throw new Error(
+					`Refusing package-ownership check on implausible path: ${String(path)}`,
+				);
+			}
+			for (const { cmd, args } of PACKAGE_OWNER_QUERIES) {
+				try {
+					const result = Bun.spawnSync([cmd, ...args(path)], {
+						timeout: 10_000,
+					});
+					if (result.exitCode !== 0) continue;
+					const output = result.stdout.toString().trim();
+					return output.length > PACKAGE_OWNER_OUTPUT_MAX_CHARS
+						? `${output.slice(0, PACKAGE_OWNER_OUTPUT_MAX_CHARS)}\n...(truncated)`
+						: output;
+				} catch (err) {
+					if ((err as { code?: string } | undefined)?.code === "ENOENT") {
+						continue;
+					}
+					throw err;
+				}
+			}
+			return "No installed package owns this path.";
+		},
+
+		/** Reverse-IP lookup via HackerTarget's free API (no key required) — what other hostnames
+		 * resolve to this same IP. Closes a real gap observed 2026-12-19: raw WHOIS on a
+		 * MojoHost-hosted destination only gave the hosting company's name, not what it's actually
+		 * used for; the co-hosted hostname list is what made that finding meaningful. Free-tier
+		 * quota errors come back as plain response text ("API count exceeded..."), not an HTTP
+		 * error — returned as-is rather than thrown, so the model sees the lookup didn't really run
+		 * instead of reading it as "no co-hosted domains found". */
+		async co_hosted_domains_lookup(input): Promise<string> {
+			const ip = input.ip;
+			if (typeof ip !== "string" || !isValidIp(ip)) {
+				throw new Error(
+					`Refusing reverse-IP lookup on non-IP input: ${String(ip)}`,
+				);
+			}
+			const res = await fetch(
+				`https://api.hackertarget.com/reverseiplookup/?q=${ip}`,
+				{ signal: AbortSignal.timeout(10_000) },
+			);
+			const text = (await res.text()).trim();
+			return text.length > CO_HOSTED_OUTPUT_MAX_CHARS
+				? `${text.slice(0, CO_HOSTED_OUTPUT_MAX_CHARS)}\n...(truncated)`
+				: text;
+		},
+
+		/** A live snapshot of what's listening/running right now — for a finding whose own `detail`
+		 * never resolved to a process (e.g. an unattributed listener), this lets the model do what a
+		 * human would: check whether a similar process is active right now and how long it's been
+		 * running, as corroborating (never conclusive — the process could have started since)
+		 * context. `ss -tulnp` mirrors network.ts's own listener scan; `ps --sort=-etime` surfaces
+		 * the most recently started processes first, capped to 50 rows so one long-running host
+		 * doesn't blow the prompt budget. */
+		async inspect_live_system_state(): Promise<string> {
+			const listeners = Bun.spawnSync(["ss", "-tulnp"]).stdout.toString();
+			const psLines = Bun.spawnSync([
+				"ps",
+				"-eo",
+				"pid,etime,comm",
+				"--sort=-etime",
+			])
+				.stdout.toString()
+				.split("\n")
+				.slice(0, LIVE_STATE_MAX_PROCESS_ROWS + 1) // +1 for the header row
+				.join("\n");
+			return `Current listeners (ss -tulnp):\n${listeners}\nRunning processes, most recently started first (ps):\n${psLines}`;
+		},
+	};
+}
+
+const WHOIS_TOOL = {
+	name: "whois_lookup",
+	description:
+		"Look up WHOIS registration details for a public IP address — who it's registered to, what organization/country, hosting vs residential. Use this when you cannot judge whether a network destination is legitimate from the finding's own detail alone.",
+	input_schema: {
+		type: "object" as const,
+		properties: {
+			ip: { type: "string" as const, description: "The IP address to look up" },
+		},
+		required: ["ip"],
+	},
+};
+
+const DNS_TOOL = {
+	name: "reverse_dns_lookup",
+	description:
+		"Look up the reverse DNS (PTR) hostname for a public IP address — often more immediately readable than raw WHOIS data (e.g. 'googleusercontent.com'). Use alongside or instead of whois_lookup when judging an unfamiliar network destination.",
+	input_schema: {
+		type: "object" as const,
+		properties: {
+			ip: { type: "string" as const, description: "The IP address to look up" },
+		},
+		required: ["ip"],
+	},
+};
+
+const PACKAGE_TOOL = {
+	name: "check_package_ownership",
+	description:
+		"Check whether a file path is owned by an installed system package (via dpkg). Use this for process or file-integrity findings involving an unfamiliar binary path — if a legitimate installed package owns it, that's a strong signal it isn't malicious; if no package owns it, that strengthens suspicion.",
+	input_schema: {
+		type: "object" as const,
+		properties: {
+			path: {
+				type: "string" as const,
+				description: "The absolute file path to check",
+			},
+		},
+		required: ["path"],
+	},
+};
+
+const COHOSTED_TOOL = {
+	name: "co_hosted_domains_lookup",
+	description:
+		"See what other hostnames/domains resolve to this same IP. Useful for judging a shared-hosting destination — a generic hosting company's WHOIS org name alone doesn't tell you what the IP is actually used for, but the co-hosted hostname list often does.",
+	input_schema: {
+		type: "object" as const,
+		properties: {
+			ip: { type: "string" as const, description: "The IP address to look up" },
+		},
+		required: ["ip"],
+	},
+};
+
+const LIVE_STATE_TOOL = {
+	name: "inspect_live_system_state",
+	description:
+		"Get a live snapshot of what's listening and running on this host right now (current ss -tulnp output plus the most recently started processes). Use this when a finding couldn't be attributed to a process, to check whether a similar process is currently active and how long it's been running — supporting context, not conclusive proof either way.",
+	input_schema: {
+		type: "object" as const,
+		properties: {},
+	},
+};
+
+const ALL_TOOLS = [
+	WHOIS_TOOL,
+	DNS_TOOL,
+	PACKAGE_TOOL,
+	COHOSTED_TOOL,
+	LIVE_STATE_TOOL,
+];
+
+/** Minimal shape of what this module actually reads from an Anthropic API response — deliberately
+ * looser than the SDK's own `Message` type so tests can script fake multi-turn responses without
+ * satisfying every field the real SDK type requires. The real `Anthropic` client's `.messages`
+ * structurally satisfies this (its responses are a superset). */
+export interface MessagesLike {
+	create(params: {
+		model: string;
+		max_tokens: number;
+		system: string;
+		tools: unknown[];
+		messages: Array<{ role: string; content: unknown }>;
+	}): Promise<{ content: Array<Record<string, unknown>> }>;
+}
+
+const MAX_TOOL_ROUNDS = 3;
+
+/** The shared tool-calling loop underneath both the per-alert triage conversation and the
+ * per-incident report conversation: reasons about the input, optionally calls one of the
+ * available tools one or more times (fed back into the conversation), and returns once the model
+ * gives a final response with no further tool requests. `parseFinal` turns that final text block
+ * into the caller's result type, or returns null for "couldn't make sense of this" — treated the
+ * same as a missing/malformed response (throws, which both callers' upstream code treats as a
+ * fail-safe "unreviewed" outcome rather than guessing). Dispatches tools purely by name — adding
+ * a new tool means adding it to `ALL_TOOLS` and to whatever `ToolRunners` map gets passed in,
+ * nothing in this loop changes. */
+async function runToolLoop<T>(
+	messagesApi: MessagesLike,
+	model: string,
+	systemPrompt: string,
+	maxTokens: number,
+	tools: ToolRunners,
+	initialMessages: Array<{ role: string; content: unknown }>,
+	parseFinal: (text: string) => T | null,
+	exceededRoundsLabel: string,
+): Promise<T> {
+	const messages = [...initialMessages];
+
+	for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+		const response = await messagesApi.create({
+			model,
+			max_tokens: maxTokens,
+			system: systemPrompt,
+			tools: ALL_TOOLS,
+			messages,
+		});
+
+		const toolUseBlocks = response.content.filter((b) => b.type === "tool_use");
+
+		if (toolUseBlocks.length === 0) {
+			const textBlock = response.content.find((b) => b.type === "text");
+			if (!textBlock || typeof textBlock.text !== "string") {
+				throw new Error("Anthropic response contained no text content");
+			}
+			const result = parseFinal(textBlock.text);
+			if (!result) {
+				throw new Error(
+					`Could not parse model response as ${exceededRoundsLabel}: ${textBlock.text.slice(0, 200)}`,
+				);
+			}
+			return result;
+		}
+
+		messages.push({ role: "assistant", content: response.content });
+
+		const toolResults = [];
+		for (const block of toolUseBlocks) {
+			const name = block.name as string;
+			const runner = tools[name];
+			const input = (block.input as Record<string, unknown>) ?? {};
+			let resultText: string;
+			if (!runner) {
+				resultText = `Unknown tool: ${name}`;
+			} else {
+				try {
+					resultText = await runner(input);
+				} catch (err) {
+					resultText = `${name} failed: ${err instanceof Error ? err.message : String(err)}`;
+				}
+			}
+			toolResults.push({
+				type: "tool_result",
+				tool_use_id: block.id,
+				content: resultText,
+			});
+		}
+		messages.push({ role: "user", content: toolResults });
+	}
+
+	throw new Error(
+		`Conversation exceeded ${MAX_TOOL_ROUNDS} tool-call rounds without a final ${exceededRoundsLabel}`,
+	);
+}
+
+/** Reasons about a single finding, optionally using the available tools, and returns a final
+ * alarming/benign verdict. Exported so tests can inject a fake `messagesApi` and fake tool
+ * runners and exercise the loop's turn-taking without touching the real SDK or real system
+ * commands. */
+export async function runTriageConversation(
+	messagesApi: MessagesLike,
+	model: string,
+	tools: ToolRunners,
+	alert: Alert,
+): Promise<TriageResult> {
+	return runToolLoop(
+		messagesApi,
+		model,
+		TRIAGE_SYSTEM_PROMPT,
+		800,
+		tools,
+		[{ role: "user", content: buildUserMessage(alert) }],
+		parseVerdict,
+		"verdict",
+	);
+}
+
+const REPORT_SYSTEM_PROMPT = `You are a security analyst writing an investigation report for a personal Host Intrusion Detection System (HIDS). You've been given a GROUP of alerts — from one detection module or several — that were correlated together because they happened close in time and shared a real identifier (the same executable path, process ID, parent directory, or IP address) — this group represents one suspected incident, not several unrelated findings. A single-module group (e.g. the same process repeatedly tripping one module's rule) is just as valid an incident as a cross-module one — don't assume multiple modules are involved, go by what's actually in the alert list below. You have the same three tools available as single-alert triage — whois_lookup, reverse_dns_lookup, and check_package_ownership — use them whenever they'd let you ground the report in real evidence instead of speculation.
+
+Write a report with exactly these three sections, in this order, as plain text with these literal headings:
+
+TIMELINE
+A chronological, one-line-per-alert list (earliest first) of what happened and when, e.g. "12:00:00 — fim: Watched file modified: /usr/bin/evil-cron".
+
+EVIDENCE PER MODULE
+For each module involved, a short paragraph of what that module's alert(s) actually showed (summary + the relevant pieces of its detail) and anything a tool lookup added.
+
+NARRATIVE
+A few sentences tying the timeline and evidence together into one coherent story of what most likely happened and why it was correlated into a single incident — name the shared identifier that linked them. If the evidence doesn't actually support treating this as a real incident (a benign explanation ties every piece together), say so plainly here rather than manufacturing alarm.
+
+Respond with ONLY the report text in that exact three-section shape — no JSON, no markdown code fences, no preamble or sign-off before/after the three sections.`;
+
+export function buildIncidentUserMessage(
+	incident: Incident,
+	alerts: Alert[],
+): string {
+	const byId = new Map(alerts.map((a) => [a.id, a]));
+	const ordered = incident.alertIds
+		.map((id) => byId.get(id))
+		.filter((a): a is Alert => a !== undefined)
+		.sort((a, b) => a.ts.localeCompare(b.ts));
+
+	const alertLines = ordered.map((a) =>
+		[
+			`Module: ${a.module}`,
+			`Time: ${a.ts}`,
+			`Severity: ${a.severity}`,
+			`Summary: ${a.summary}`,
+			`Detail: ${JSON.stringify(a.detail)}`,
+		].join("\n"),
+	);
+
+	return [
+		`Shared identifier that linked these alerts: ${incident.sharedIdentifier}`,
+		`Modules involved: ${incident.modules.join(", ")}`,
+		`Window: ${incident.windowStart} to ${incident.windowEnd}`,
+		"",
+		"Alerts in this incident (chronological):",
+		...alertLines,
+	].join("\n");
+}
+
+/** Validates the model's final report text is non-empty and contains all three required section
+ * headings — doesn't parse/split the sections out (the email template just renders the whole
+ * text), just confirms the model actually followed the structure rather than returning something
+ * unusable. Returns null (treated as a fail-safe-worthy parse failure by runToolLoop) if the
+ * shape doesn't hold. */
+export function validateIncidentReport(raw: string): string | null {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return null;
+	if (
+		!trimmed.includes("TIMELINE") ||
+		!trimmed.includes("EVIDENCE PER MODULE") ||
+		!trimmed.includes("NARRATIVE")
+	) {
+		return null;
+	}
+	return trimmed;
+}
+
+/** Reasons about a correlated group of alerts (an `Incident`, built by correlate.ts) and returns
+ * a structured investigation report as plain text. Same tool access and same fail-safe-on-failure
+ * contract as `runTriageConversation` — an API failure, unparseable response, or exceeding the
+ * tool-round cap throws, which the caller (incident-store.ts wiring, step 6) must record as
+ * `unreviewed` rather than silently dropping or emailing a report claiming confidence it doesn't
+ * have. */
+export async function runIncidentReportConversation(
+	messagesApi: MessagesLike,
+	model: string,
+	tools: ToolRunners,
+	incident: Incident,
+	alerts: Alert[],
+): Promise<string> {
+	return runToolLoop(
+		messagesApi,
+		model,
+		REPORT_SYSTEM_PROMPT,
+		1500,
+		tools,
+		[{ role: "user", content: buildIncidentUserMessage(incident, alerts) }],
+		validateIncidentReport,
+		"investigation report",
+	);
+}
+
+function createAnthropicClient(apiKey: string, model: string): TriageClient {
+	const client = new Anthropic({ apiKey });
+	const tools = createSystemToolRunners();
+	return {
+		judge: (alert: Alert) =>
+			runTriageConversation(
+				client.messages as unknown as MessagesLike,
+				model,
+				tools,
+				alert,
+			),
+		generateReport: (incident: Incident, alerts: Alert[]) =>
+			runIncidentReportConversation(
+				client.messages as unknown as MessagesLike,
+				model,
+				tools,
+				incident,
+				alerts,
+			),
+	};
+}
+
+export function createTriageModule(
+	ctx: ModuleContext,
+	clientOverride?: TriageClient,
+): Module {
+	const { config, db, recorder } = ctx;
+	let timer: ReturnType<typeof setInterval> | null = null;
+	let client = clientOverride ?? null;
+
+	function getClient(): TriageClient {
+		if (client) return client;
+		if (!existsSync(config.agent.apiKeyEnvPath)) {
+			throw new Error(
+				`Anthropic credentials file not found at ${config.agent.apiKeyEnvPath} — triage is disabled until this exists.`,
+			);
+		}
+		const apiKey = loadEnv(config.agent.apiKeyEnvPath).ANTHROPIC_API_KEY;
+		if (!apiKey) {
+			throw new Error(
+				`${config.agent.apiKeyEnvPath} is missing ANTHROPIC_API_KEY.`,
+			);
+		}
+		client = createAnthropicClient(apiKey, config.agent.model);
+		return client;
+	}
+
+	async function scanNow(): Promise<void> {
+		const triaged = getTriagedAlertIds(db);
+		// getAlerts() defaults to non-suppressed only — whitelisted noise never reaches this loop.
+		const untriaged = getAlerts(db, { limit: 200 }).filter(
+			(a) => !triaged.has(a.id),
+		);
+
+		for (const alert of untriaged) {
+			let result: TriageResult;
+			try {
+				result = await getClient().judge(alert);
+			} catch (err) {
+				// Fail-safe: an API failure or unparseable response must never silently drop the
+				// finding or be treated as implicit BENIGN. Recorded as "unreviewed" so it still
+				// reads as needing a human look, same as if this module didn't exist.
+				insertVerdict(db, {
+					alertId: alert.id,
+					verdict: "unreviewed",
+					reasoning: err instanceof Error ? err.message : String(err),
+					suggestions: "",
+				});
+				continue;
+			}
+
+			insertVerdict(db, {
+				alertId: alert.id,
+				verdict: result.verdict,
+				reasoning: result.reasoning,
+				suggestions: result.suggestions,
+			});
+
+			// Critical findings were already emailed instantly by record()/flush() before this
+			// module ever ran — escalate() here would be a duplicate email. This pass only adds
+			// dashboard-visible reasoning for them (async enrichment, confirmed design).
+			if (alert.severity !== "critical" && result.verdict === "alarming") {
+				const finding: Finding = {
+					module: alert.module,
+					severity: alert.severity,
+					summary: alert.summary,
+					detail: alert.detail,
+				};
+				recorder.escalate(alert.id, finding, result.reasoning);
+			}
+		}
+
+		await correlateAndReport(untriaged);
+	}
+
+	/**
+	 * Runs after the per-alert pass above, over the same alert batch (per the design doc:
+	 * piggyback on the existing cycle, no new scheduler). Skips alerts already folded into a
+	 * recorded incident so a restart or next cycle doesn't regenerate/re-send an existing
+	 * report. Only groups of 2+ alerts sharing an identifier produce an incident (correlateAlerts'
+	 * own contract, same-module or cross-module alike) — a quiet cycle with no match is a no-op.
+	 */
+	async function correlateAndReport(alerts: Alert[]): Promise<void> {
+		const alreadyCorrelated = getCorrelatedAlertIds(db);
+		const candidates = alerts.filter((a) => !alreadyCorrelated.has(a.id));
+		const incidents = correlateAlerts(candidates, config.agent.intervalMs);
+
+		for (const incident of incidents) {
+			const stored = insertIncident(db, incident);
+			const incidentAlerts = candidates.filter((a) =>
+				incident.alertIds.includes(a.id),
+			);
+
+			let report: string;
+			try {
+				report = await getClient().generateReport(incident, incidentAlerts);
+			} catch (err) {
+				// Same fail-safe contract as per-alert triage: never silently drop a correlated
+				// incident. The error text stands in for the missing report so it's still visible
+				// on the record, same spirit as triage-store's "unreviewed" reasoning field.
+				updateIncident(db, stored.id, {
+					status: "unreviewed",
+					report: err instanceof Error ? err.message : String(err),
+				});
+				continue;
+			}
+
+			updateIncident(db, stored.id, { status: "generated", report });
+
+			const { subject, text, html } = buildIncidentReportEmail(
+				incident,
+				report,
+			);
+			const sent = await recorder.sendReportEmail(subject, text, html);
+			if (sent) updateIncident(db, stored.id, { emailed: true });
+		}
+	}
+
+	function start(): void {
+		if (!config.agent.enabled) return;
+		timer = setInterval(() => void scanNow(), config.agent.intervalMs);
+	}
+
+	function stop(): void {
+		if (timer) clearInterval(timer);
+	}
+
+	return { scanNow, start, stop };
+}

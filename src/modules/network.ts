@@ -1,7 +1,10 @@
 import { upsertScanStatus } from "../state/history-db.ts";
 import { readJson, writeJsonAtomic } from "../state/json-store.ts";
+import { noopSignatureDbStore } from "../state/signature-db-store.ts";
 import {
+	buildSuspiciousFinding,
 	checkSuspiciousExePath,
+	hashSuspiciousBinary,
 	resolveExePath,
 } from "./suspicious-process.ts";
 import type { Module, ModuleContext } from "./types.ts";
@@ -102,6 +105,43 @@ export function listenerKey(l: Listener): string {
 	return `${l.proto}:${l.localAddress}`;
 }
 
+/** Finds a listener by its `listenerKey()` in a fresh `ss -tulnp` re-scan. Pulled out as its own
+ * function so the retry logic in scanNow() is testable without mocking Bun.spawnSync. */
+export function findListenerByKey(
+	listeners: Listener[],
+	key: string,
+): Listener | undefined {
+	return listeners.find((l) => listenerKey(l) === key);
+}
+
+// `ss -p`'s pid resolution is a known race, not just a permissions gap: it walks /proc/*/fd/* at
+// call time to match each socket's inode to a pid, and that per-row match can silently come back
+// empty even for a same-uid, long-running, perfectly normal process — reproduced live on Ixalan
+// 2026-12-19 (`ss -lunp` on Spotify's own 5353/mDNS cluster: 4 of 5 identical rows resolved
+// "spotify", the 5th had a blank process field, same instant, same port, same process). That blank
+// row is indistinguishable by itself from a genuine unattributable listener (the thing this module
+// must treat as ALARMING per policy — see the comment at the alert site below), so a one-shot `ss`
+// read isn't enough evidence either way. A couple of short-delay re-reads resolve the race in the
+// common (benign) case without weakening the "truly unknown stays ALARMING" guarantee: a real
+// hidden listener will still fail to resolve across every retry too.
+const PROCESS_RESOLUTION_RETRIES = 2;
+const PROCESS_RESOLUTION_RETRY_DELAY_MS = 300;
+
+async function resolveListenerProcess(listener: Listener): Promise<Listener> {
+	if (listener.process) return listener; // already resolved, nothing to retry
+	const key = listenerKey(listener);
+	for (let attempt = 0; attempt < PROCESS_RESOLUTION_RETRIES; attempt++) {
+		await Bun.sleep(PROCESS_RESOLUTION_RETRY_DELAY_MS);
+		const retryResult = Bun.spawnSync(["ss", "-tulnp"]);
+		const retried = findListenerByKey(
+			parseListeners(retryResult.stdout.toString()),
+			key,
+		);
+		if (retried?.process) return retried;
+	}
+	return listener; // still unresolved after retries — treat as genuinely unknown
+}
+
 /** `ss -tnp state established` — no Netid column (already tcp-only): RecvQ SendQ Local Peer Process */
 export function parseEstablishedTcp(output: string): OutboundConn[] {
 	const lines = output.split("\n").slice(1);
@@ -146,9 +186,19 @@ export function parseConnectedUdp(output: string): OutboundConn[] {
 
 export function createNetworkModule(ctx: ModuleContext): Module {
 	const { config, db, recorder } = ctx;
+	const signatureDb = ctx.signatureDb ?? noopSignatureDbStore();
 	const baselinePath = `${config.dataDir}/baseline-network.json`;
 	const outboundFirstSeenPath = `${config.dataDir}/outbound-first-seen.json`;
 	let timer: ReturnType<typeof setInterval> | null = null;
+
+	// Mirrors process.ts's alertedCriticalKeys: a still-running suspicious process (e.g. a
+	// self-updating binary whose old file was unlinked while the process kept running) alerts once
+	// per pid instead of once per poll cycle for every established connection it holds — without
+	// this, a long-lived process making outbound calls to a rotating set of CDN edge IPs (e.g. the
+	// daemon's own bun runtime calling api.anthropic.com) re-alerts every single poll, forever.
+	// Replaced wholesale each scan, so a pid that exits is pruned and free to alert again on
+	// recurrence (new pid, or the same pid reappearing suspicious another way).
+	let alertedSuspiciousKeys = new Set<string>();
 
 	function checkOutbound(
 		conns: OutboundConn[],
@@ -167,30 +217,52 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 			{},
 		);
 		let newPairs = 0;
+		const currentSuspiciousKeys = new Set<string>();
 
 		for (const conn of conns) {
 			const pid = extractPid(conn.process);
 			const exePath = pid !== null ? resolveExePath(pid) : null;
-			if (!exePath) continue; // process exited between listing and resolving — can't attribute
+			if (pid === null || !exePath) continue; // process exited between listing and resolving — can't attribute
 
 			// Layer 1: a process already suspicious for existing (deleted binary / suspicious path) is
-			// ALWAYS alert-worthy the moment it talks to the network, no dedup — same as process.ts
-			// never lets a suspicious binary go quiet just because we've seen it before.
+			// alert-worthy the moment it talks to the network — but deduped per pid+reason+exePath,
+			// mirroring process.ts's alertedCriticalKeys, so a long-lived offender (e.g. a self-updating
+			// binary whose old file was unlinked while the process kept running) alerts once instead of
+			// once per poll cycle for every established connection and every rotating CDN edge IP it
+			// talks to. A fresh pid (process restarted) or a new suspicious reason still alerts again.
 			const suspicious = checkSuspiciousExePath(
 				exePath,
 				config.process.suspiciousDirs,
+				config.process.deletedBinaryAllowlist,
 			);
 			if (suspicious.suspicious) {
-				recorder.record({
-					module: "network",
-					severity: "critical",
-					summary: `Suspicious process (${suspicious.reason}) made an outbound connection: ${exePath} -> ${conn.peerAddress} (${conn.proto})`,
-					detail: { ...conn, exePath },
-				});
+				const key = `${suspicious.reason}:${pid}:${exePath}`;
+				currentSuspiciousKeys.add(key);
+				if (!alertedSuspiciousKeys.has(key)) {
+					const sha256 = hashSuspiciousBinary(pid, suspicious);
+					const finding = buildSuspiciousFinding({
+						summaryBase: `Suspicious process (${suspicious.reason}) made an outbound connection: ${exePath} -> ${conn.peerAddress} (${conn.proto})`,
+						detail: { ...conn, exePath },
+						sha256,
+						match: sha256 ? signatureDb.lookup(sha256) : null,
+					});
+					recorder.record({
+						module: "network",
+						severity: "critical",
+						...finding,
+					});
+				}
 				continue;
 			}
 
 			// Layer 2: first-ever connection from this exe path to this destination's subnet.
+			// Exempt paths (browsers) skip this entirely — see outboundExemptExePaths' doc comment.
+			const resolvedExePath = exePath.endsWith(" (deleted)")
+				? exePath.slice(0, -" (deleted)".length)
+				: exePath;
+			if (config.network.outboundExemptExePaths.includes(resolvedExePath))
+				continue;
+
 			const destinationHost = extractDestinationHost(conn.peerAddress);
 			const subnetKey = toSubnetKey(destinationHost);
 			const isNewBinary = !firstSeen[exePath];
@@ -215,6 +287,7 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 		}
 
 		writeJsonAtomic(outboundFirstSeenPath, firstSeen);
+		alertedSuspiciousKeys = currentSuspiciousKeys;
 		return newPairs;
 	}
 
@@ -231,11 +304,16 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 		const listeners = parseListeners(listenResult.stdout.toString());
 		let newListeners = 0;
 
-		for (const listener of listeners) {
-			const key = listenerKey(listener);
+		for (const rawListener of listeners) {
+			const key = listenerKey(rawListener);
 			if (!known.has(key)) {
 				known.add(key);
 				newListeners++;
+
+				// A blank process field from `ss` gets a couple of short-delay re-reads before we
+				// trust it as genuinely unattributable — see resolveListenerProcess()'s comment for
+				// why a single `ss` read isn't reliable evidence either way.
+				const listener = await resolveListenerProcess(rawListener);
 
 				// Resolved once per new listener (not just inside the UDP-ephemeral branch below) so
 				// it can also be attached to the alert's `detail` — that's what lets the dashboard's

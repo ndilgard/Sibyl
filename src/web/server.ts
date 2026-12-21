@@ -9,6 +9,7 @@ import {
 	type HistoryStore,
 	type ScanStatus,
 } from "../state/history-db.ts";
+import { getIncidents } from "../state/incident-store.ts";
 import {
 	addWhitelistRule,
 	defaultWhitelistField,
@@ -17,7 +18,10 @@ import {
 } from "../state/whitelist-store.ts";
 import { getOrCreateLinkSecret, verifyAlertToken } from "./link-auth.ts";
 
-function escapeHtml(s: unknown): string {
+/** Exported for reuse by policy.ts's HTML alert emails — same escaping need, same rule: any
+ * value that could contain attacker-influenced or AI-generated content must be escaped before
+ * landing in HTML, here or there. */
+export function escapeHtml(s: unknown): string {
 	return String(s).replace(
 		/[&<>"']/g,
 		(c) =>
@@ -201,6 +205,13 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 						limit: limit ? Number(limit) : undefined,
 						suppressed: suppressed === null ? undefined : suppressed === "true",
 					}),
+				);
+			}
+
+			if (url.pathname === "/api/incidents") {
+				const limit = url.searchParams.get("limit");
+				return Response.json(
+					getIncidents(db, { limit: limit ? Number(limit) : undefined }),
 				);
 			}
 

@@ -4,6 +4,7 @@ import {
 	extractDestinationHost,
 	extractPid,
 	extractPort,
+	findListenerByKey,
 	listenerKey,
 	parseConnectedUdp,
 	parseEstablishedTcp,
@@ -49,6 +50,31 @@ describe("listenerKey", () => {
 		expect(
 			listenerKey({ proto: "tcp", localAddress: "127.0.0.1:631", process: "" }),
 		).toBe("tcp:127.0.0.1:631");
+	});
+});
+
+describe("findListenerByKey", () => {
+	test("finds a listener matching proto+localAddress", () => {
+		const listeners = [
+			{ proto: "udp", localAddress: "0.0.0.0:5353", process: "" },
+			{
+				proto: "udp",
+				localAddress: "0.0.0.0:57117",
+				process: 'users:(("spotify",pid=1,fd=1))',
+			},
+		];
+		expect(findListenerByKey(listeners, "udp:0.0.0.0:57117")).toEqual({
+			proto: "udp",
+			localAddress: "0.0.0.0:57117",
+			process: 'users:(("spotify",pid=1,fd=1))',
+		});
+	});
+
+	test("returns undefined when no listener matches (socket already closed)", () => {
+		const listeners = [
+			{ proto: "udp", localAddress: "0.0.0.0:5353", process: "" },
+		];
+		expect(findListenerByKey(listeners, "udp:0.0.0.0:57117")).toBeUndefined();
 	});
 });
 
