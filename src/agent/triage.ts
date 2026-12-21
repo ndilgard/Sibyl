@@ -458,7 +458,7 @@ export async function runTriageConversation(
 	);
 }
 
-const REPORT_SYSTEM_PROMPT = `You are a security analyst writing an investigation report for a personal Host Intrusion Detection System (HIDS). You've been given a GROUP of alerts from different detection modules that were correlated together because they happened close in time and shared a real identifier (the same executable path, process ID, parent directory, or IP address) — this group represents one suspected incident, not several unrelated findings. You have the same three tools available as single-alert triage — whois_lookup, reverse_dns_lookup, and check_package_ownership — use them whenever they'd let you ground the report in real evidence instead of speculation.
+const REPORT_SYSTEM_PROMPT = `You are a security analyst writing an investigation report for a personal Host Intrusion Detection System (HIDS). You've been given a GROUP of alerts — from one detection module or several — that were correlated together because they happened close in time and shared a real identifier (the same executable path, process ID, parent directory, or IP address) — this group represents one suspected incident, not several unrelated findings. A single-module group (e.g. the same process repeatedly tripping one module's rule) is just as valid an incident as a cross-module one — don't assume multiple modules are involved, go by what's actually in the alert list below. You have the same three tools available as single-alert triage — whois_lookup, reverse_dns_lookup, and check_package_ownership — use them whenever they'd let you ground the report in real evidence instead of speculation.
 
 Write a report with exactly these three sections, in this order, as plain text with these literal headings:
 
@@ -645,8 +645,8 @@ export function createTriageModule(
 	 * Runs after the per-alert pass above, over the same alert batch (per the design doc:
 	 * piggyback on the existing cycle, no new scheduler). Skips alerts already folded into a
 	 * recorded incident so a restart or next cycle doesn't regenerate/re-send an existing
-	 * report. Only groups of 2+ alerts across 2+ modules produce an incident (correlateAlerts'
-	 * own contract) — a quiet cycle with no cross-module match is a no-op.
+	 * report. Only groups of 2+ alerts sharing an identifier produce an incident (correlateAlerts'
+	 * own contract, same-module or cross-module alike) — a quiet cycle with no match is a no-op.
 	 */
 	async function correlateAndReport(alerts: Alert[]): Promise<void> {
 		const alreadyCorrelated = getCorrelatedAlertIds(db);

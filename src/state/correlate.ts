@@ -2,15 +2,21 @@ import type { Alert } from "./history-db.ts";
 import { extractIdentifiers } from "./identifiers.ts";
 
 /**
- * Groups alerts from *different* modules into incidents when they fall within a shared time
- * window AND share a real identifier (same exePath, pid, parent directory, or IP) — see
- * ~/.claude/plans/hids-cross-module-correlation.md for the full design/rationale. Deliberately
- * not time-window-only and not LLM-judged: hand-coded identifier matching is auditable and won't
- * lump unrelated coincidences together during a busy scan.
+ * Groups alerts into incidents when they fall within a shared time window AND share a real
+ * identifier (same exePath, pid, parent directory, or IP) — see
+ * ~/.claude/plans/hids-cross-module-correlation.md for the original cross-module design/rationale.
+ * Deliberately not time-window-only and not LLM-judged: hand-coded identifier matching is
+ * auditable and won't lump unrelated coincidences together during a busy scan.
  *
- * Same-module alerts never correlate with each other here — that's already deduped/suppressed by
- * each module's own logic before an alert reaches this stage. This engine only looks for links
- * *across* modules.
+ * Originally cross-module only, on the assumption that same-module noise was already
+ * deduped/suppressed by each module's own logic before reaching this stage. 2026-12-20 found a
+ * real gap in that assumption: network.ts's own subnet-level dedup wasn't enough to stop 85 of 89
+ * alerts in a day being the same "known process, new destination" rule firing repeatedly on one
+ * exePath (a browser) — all from a single module, so the cross-module-only version never grouped
+ * them into one incident for a human to glance at once. Same-module groups now correlate too, on
+ * the same identifier-matching rule; a module emitting a real flood of same-module alerts that
+ * share an identifier is exactly the kind of pattern this feature should surface as one incident
+ * instead of N individually-triaged alerts.
  */
 
 export interface Incident {
@@ -51,10 +57,10 @@ function union(parent: number[], a: number, b: number): void {
 }
 
 /**
- * Groups `alerts` into cross-module incidents. Only groups of 2+ alerts spanning 2+ distinct
- * modules are returned — a lone alert, or several alerts from only one module, is not an
- * incident on its own and produces no entry. `windowMs` bounds how far apart (by `ts`) two
- * alerts may be and still be considered for correlation (inclusive of the boundary).
+ * Groups `alerts` into incidents, same-module or cross-module alike. Only groups of 2+ alerts
+ * sharing an identifier are returned — a lone alert is not an incident on its own and produces no
+ * entry. `windowMs` bounds how far apart (by `ts`) two alerts may be and still be considered for
+ * correlation (inclusive of the boundary).
  */
 export function correlateAlerts(alerts: Alert[], windowMs: number): Incident[] {
 	const n = alerts.length;
@@ -70,7 +76,6 @@ export function correlateAlerts(alerts: Alert[], windowMs: number): Incident[] {
 
 	for (let i = 0; i < n; i++) {
 		for (let j = i + 1; j < n; j++) {
-			if (alerts[i].module === alerts[j].module) continue;
 			if (Math.abs(times[i] - times[j]) > windowMs) continue;
 
 			for (const idA of idsByAlert[i]) {
@@ -100,7 +105,6 @@ export function correlateAlerts(alerts: Alert[], windowMs: number): Incident[] {
 	for (const [root, indices] of groups) {
 		if (indices.length < 2) continue;
 		const modules = new Set(indices.map((i) => alerts[i].module));
-		if (modules.size < 2) continue;
 
 		const groupTimes = indices.map((i) => times[i]);
 		incidents.push({

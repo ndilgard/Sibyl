@@ -50,7 +50,7 @@ describe("correlateAlerts", () => {
 		expect(correlateAlerts(alerts, WINDOW_MS)).toEqual([]);
 	});
 
-	test("same-module alerts sharing an identifier do not correlate", () => {
+	test("same-module alerts sharing an identifier DO correlate (2026-12-20: a module's own dedup can't always keep up, e.g. network.ts's browser noise)", () => {
 		const alerts = [
 			alert("a1", "process", "2026-11-09T12:00:00.000Z", {
 				pid: "100",
@@ -62,7 +62,37 @@ describe("correlateAlerts", () => {
 			}),
 		];
 
-		expect(correlateAlerts(alerts, WINDOW_MS)).toEqual([]);
+		const incidents = correlateAlerts(alerts, WINDOW_MS);
+
+		expect(incidents).toHaveLength(1);
+		expect(incidents[0].alertIds.sort()).toEqual(["a1", "a2"]);
+		expect(incidents[0].modules).toEqual(["process"]);
+	});
+
+	test("3+ same-module alerts sharing an identifier all fold into one incident", () => {
+		const alerts = [
+			alert("a1", "network", "2026-12-20T19:52:28.000Z", {
+				exePath: "/usr/lib/firefox/firefox",
+				remoteAddress: "3.215.245.134",
+			}),
+			alert("a2", "network", "2026-12-20T19:52:28.000Z", {
+				exePath: "/usr/lib/firefox/firefox",
+				remoteAddress: "162.55.233.28",
+			}),
+			alert("a3", "network", "2026-12-20T19:57:00.000Z", {
+				exePath: "/usr/lib/firefox/firefox",
+				remoteAddress: "185.53.179.200",
+			}),
+		];
+
+		const incidents = correlateAlerts(alerts, WINDOW_MS);
+
+		expect(incidents).toHaveLength(1);
+		expect(incidents[0].alertIds.sort()).toEqual(["a1", "a2", "a3"]);
+		expect(incidents[0].modules).toEqual(["network"]);
+		expect(incidents[0].sharedIdentifier).toBe(
+			"exePath:/usr/lib/firefox/firefox",
+		);
 	});
 
 	test("two alerts exactly at the window boundary still correlate (inclusive)", () => {
