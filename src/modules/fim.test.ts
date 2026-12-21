@@ -28,6 +28,7 @@ function config(overrides: Partial<HidsConfig["fim"]> = {}): HidsConfig {
 			pollIntervalMs: 10000,
 			suspiciousDirs: [],
 			deletedBinaryAllowlist: [],
+			packageUpgradeGraceDays: 10,
 		},
 		auth: { reconnectBackoffMs: 5000 },
 		network: {

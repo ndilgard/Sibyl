@@ -10,11 +10,14 @@ import {
 	insertIncident,
 	updateIncident,
 } from "../state/incident-store.ts";
+import { isPlausiblePath } from "../state/package-ownership.ts";
 import {
 	getTriagedAlertIds,
 	insertVerdict,
 	type Verdict,
 } from "../state/triage-store.ts";
+
+export { isPlausiblePath } from "../state/package-ownership.ts";
 
 /**
  * The AI triage layer: reviews warning/info findings that AlertRecorder never emails (see
@@ -115,18 +118,6 @@ export function isValidIp(s: string): boolean {
 	// to reject non-IP input without implementing the full RFC 4291 compression grammar.
 	const ipv6 = /^[0-9a-fA-F:]+$/;
 	return ipv6.test(s) && s.includes(":") && s.length >= 3;
-}
-
-/** Sanity check before a path reaches `Bun.spawnSync(["dpkg", "-S", path])` — not primarily a
- * shell-injection concern (args array, not a shell string, is already immune to that), but bounds
- * length and requires an absolute path so the tool does only what it's for. Rejects null bytes
- * outright, since those are never valid in a real filesystem path and Bun.spawnSync (like Node)
- * throws on them anyway — better to fail with a clear "invalid tool input" than a cryptic runtime
- * error deeper in the call stack. */
-export function isPlausiblePath(s: string): boolean {
-	if (s.length === 0 || s.length > 4096) return false;
-	if (s.includes("\0")) return false;
-	return s.startsWith("/");
 }
 
 /** A tool runner receives the model's raw tool-call input and returns the text to feed back into
