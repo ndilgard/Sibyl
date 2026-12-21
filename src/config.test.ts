@@ -27,6 +27,7 @@ function baseConfig(overrides: Partial<HidsConfig> = {}): HidsConfig {
 			alertOnNewListener: true,
 			alertOnOutbound: true,
 			alertOnUdp: undefined as unknown as boolean,
+			outboundExemptExePaths: undefined as unknown as string[],
 		},
 		alert: { debounceMs: 60000, emailOnNewBinary: false },
 		heartbeat: undefined as unknown as HidsConfig["heartbeat"],
@@ -57,6 +58,21 @@ describe("applyConfigDefaults", () => {
 	test("defaults watchTrustedProcessBinaries to true when absent", () => {
 		const result = applyConfigDefaults(baseConfig());
 		expect(result.fim.watchTrustedProcessBinaries).toBe(true);
+	});
+
+	test("defaults outboundExemptExePaths to the known-browser list when absent", () => {
+		const result = applyConfigDefaults(baseConfig());
+		expect(result.network.outboundExemptExePaths).toContain(
+			"/usr/lib/firefox/firefox",
+		);
+	});
+
+	test("preserves an explicit outboundExemptExePaths (including empty)", () => {
+		const config = baseConfig();
+		config.network.outboundExemptExePaths = [];
+		expect(applyConfigDefaults(config).network.outboundExemptExePaths).toEqual(
+			[],
+		);
 	});
 
 	test("preserves an explicit watchTrustedProcessBinaries: false", () => {

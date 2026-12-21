@@ -26,6 +26,17 @@ export interface HidsConfig {
 		alertOnNewListener: boolean;
 		alertOnOutbound: boolean;
 		alertOnUdp: boolean;
+		/** Exact exe paths exempted from "new destination" outbound alerts (Layer 2 in
+		 * network.ts). A general-purpose browser is expected to contact a huge, constantly-changing
+		 * set of destinations as a normal function of browsing the web — subnet-level grouping
+		 * (toSubnetKey) already absorbs CDN edge-IP churn within a known provider, but it can't
+		 * absorb genuinely new sites/services, which a browser encounters by design, all day long.
+		 * That makes this specific alert zero-signal for browsers: 2026-12-20 audit found 85 of 89
+		 * HIDS alerts in 24h were this exact rule firing on Firefox. Layer 1 (suspicious path /
+		 * deleted binary) still applies to these exes regardless — this only suppresses Layer 2.
+		 * Matched on the full resolved path (never a basename), same convention as
+		 * deletedBinaryAllowlist. */
+		outboundExemptExePaths: string[];
 	};
 	alert: { debounceMs: number; emailOnNewBinary: boolean };
 	heartbeat: {
@@ -71,6 +82,12 @@ function expandHome(path: string): string {
  * the defaulting rules can be unit-tested without touching disk. */
 export function applyConfigDefaults(raw: HidsConfig): HidsConfig {
 	raw.network.alertOnUdp ??= false; // default off — UDP "listeners" are mostly ephemeral app noise (WebRTC/QUIC/DNS)
+	raw.network.outboundExemptExePaths ??= [
+		// Browsers: contacting new destinations is their entire normal function, not a security
+		// signal. See the field's doc comment in HidsConfig for the 2026-12-20 noise audit.
+		"/usr/lib/firefox/firefox",
+		"/opt/google/chrome/chrome",
+	];
 	raw.fim.watchTrustedProcessBinaries ??= true;
 	raw.process.deletedBinaryAllowlist ??= [
 		// GNOME session/input helpers — long-lived, never self-restart, so they ride out every

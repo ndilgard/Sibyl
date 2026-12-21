@@ -28,7 +28,11 @@
     "pollIntervalMs": 30000,
     "alertOnNewListener": true,
     "alertOnOutbound": true,
-    "alertOnUdp": false
+    "alertOnUdp": false,
+    "outboundExemptExePaths": [
+      "/usr/lib/firefox/firefox",
+      "/opt/google/chrome/chrome"
+    ]
   },
   "alert": {
     "debounceMs": 45000,

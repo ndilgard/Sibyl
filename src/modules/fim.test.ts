@@ -35,6 +35,7 @@ function config(overrides: Partial<HidsConfig["fim"]> = {}): HidsConfig {
 			alertOnNewListener: true,
 			alertOnOutbound: true,
 			alertOnUdp: false,
+			outboundExemptExePaths: [],
 		},
 		alert: { debounceMs: 60000, emailOnNewBinary: false },
 		heartbeat: { enabled: false, url: "", intervalMs: 120000 },

@@ -256,6 +256,13 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 			}
 
 			// Layer 2: first-ever connection from this exe path to this destination's subnet.
+			// Exempt paths (browsers) skip this entirely — see outboundExemptExePaths' doc comment.
+			const resolvedExePath = exePath.endsWith(" (deleted)")
+				? exePath.slice(0, -" (deleted)".length)
+				: exePath;
+			if (config.network.outboundExemptExePaths.includes(resolvedExePath))
+				continue;
+
 			const destinationHost = extractDestinationHost(conn.peerAddress);
 			const subnetKey = toSubnetKey(destinationHost);
 			const isNewBinary = !firstSeen[exePath];
