@@ -9,7 +9,7 @@ enforcement/blocking) across five monitoring modules, plus an agentic triage lay
 anything not clear-cut enough to page immediately:
 
 - **File integrity** — hashes a configurable watch list (`~/.ssh`, dotfiles, `/etc/passwd`,
-  hal-skeleton's `credentials/` dir), real-time via `fs.watch` plus a periodic full re-walk
+  a `credentials/` dir), real-time via `fs.watch` plus a periodic full re-walk
   safety net. `/etc/sudoers` is deliberately excluded — not readable by a normal user.
 - **Process** — polls `/proc` every 10s; flags anything running from `/tmp`/`/dev/shm`/`/var/tmp`
   or a deleted-on-disk binary immediately. New-but-legitimate binaries are absorbed into an
@@ -113,7 +113,7 @@ turns out too broad can be reviewed and undone instead of silently hiding histor
 
 `config/hids.config.json` (copy from `config/hids.config.json.example`). Key fields: `dataDir`
 (defaults to `/mnt/omv/HIDS`, override via `HIDS_DATA_DIR`), `gmailEnvPath` (defaults to
-hal-skeleton's existing `credentials/gmail-smtp.env`, override via `HIDS_GMAIL_ENV_PATH`), and
+`credentials/gmail-smtp.env`, override via `HIDS_GMAIL_ENV_PATH`), and
 per-module intervals/thresholds.
 
 ## Known limits
