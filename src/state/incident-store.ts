@@ -23,6 +23,9 @@ export interface IncidentRecord extends Incident {
 	status: IncidentReportStatus;
 	report: string;
 	emailed: boolean;
+	/** Human-confirmed "I looked at this" flag, independent of status/emailed — a generated
+	 * report can be read and still worth a manual check-off once acted on (or dismissed). */
+	reviewed: boolean;
 	ts: string;
 }
 
@@ -58,6 +61,7 @@ export function insertIncident(
 		status: "pending",
 		report: "",
 		emailed: false,
+		reviewed: false,
 		ts: new Date().toISOString(),
 	};
 	appendFileSync(incidentsPath(store), `${JSON.stringify(record)}\n`);
@@ -70,7 +74,9 @@ export function insertIncident(
 export function updateIncident(
 	store: HistoryStore,
 	id: string,
-	patch: Partial<Pick<IncidentRecord, "status" | "report" | "emailed">>,
+	patch: Partial<
+		Pick<IncidentRecord, "status" | "report" | "emailed" | "reviewed">
+	>,
 ): IncidentRecord | undefined {
 	const existing = getIncidentById(store, id);
 	if (!existing) return undefined;

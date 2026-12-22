@@ -39,6 +39,7 @@ describe("insertIncident / getIncidentById round-trip", () => {
 		expect(record.status).toBe("pending");
 		expect(record.report).toBe("");
 		expect(record.emailed).toBe(false);
+		expect(record.reviewed).toBe(false);
 
 		const found = getIncidentById(store, "incident-1");
 		expect(found?.alertIds).toEqual(["a1", "a2"]);
@@ -93,6 +94,24 @@ describe("updateIncident", () => {
 		expect(
 			updateIncident(store, "ghost", { status: "generated" }),
 		).toBeUndefined();
+	});
+
+	test("marking reviewed is independent of status/emailed and round-trips", () => {
+		insertIncident(store, sampleIncident({ id: "incident-4" }));
+		updateIncident(store, "incident-4", {
+			status: "generated",
+			report: "narrative",
+		});
+		const reviewed = updateIncident(store, "incident-4", { reviewed: true });
+
+		expect(reviewed?.reviewed).toBe(true);
+		expect(reviewed?.status).toBe("generated");
+		expect(getIncidentById(store, "incident-4")?.reviewed).toBe(true);
+
+		const unreviewed = updateIncident(store, "incident-4", {
+			reviewed: false,
+		});
+		expect(unreviewed?.reviewed).toBe(false);
 	});
 });
 

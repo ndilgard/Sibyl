@@ -156,6 +156,7 @@
   .inc-status.pending { color: var(--warn); }
   .inc-status.unreviewed { color: var(--crit); }
   .inc-emailed { font-size: 0.75rem; color: var(--muted); }
+  .inc-reviewed { display: flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--muted); }
   .incident .report {
     padding: 0 0.9rem 0.9rem;
     white-space: pre-wrap;
@@ -376,6 +377,16 @@ async function removeRule(id) {
   refresh();
 }
 
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+async function toggleIncidentReviewed(id, checked) {
+  await fetch(`/api/incidents/${id}/review`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ reviewed: checked }),
+  });
+  refresh();
+}
+
 async function refresh() {
   const [status, alerts, remote, liveness, whitelist, suppressed, incidents] = await Promise.all([
     fetch('/api/status').then(r => r.json()),
@@ -538,6 +549,10 @@ function renderIncidents(incidents) {
           <span>${new Date(inc.windowStart).toLocaleString()} – ${new Date(inc.windowEnd).toLocaleTimeString()}</span>
           <span class="inc-emailed">${inc.emailed ? 'emailed' : 'not yet emailed'}</span>
           <span class="inc-status ${inc.status}">${statusLabel}</span>
+          <label class="inc-reviewed" onclick="event.stopPropagation()">
+            <input type="checkbox" ${inc.reviewed ? 'checked' : ''} onchange="toggleIncidentReviewed('${inc.id}', this.checked)" />
+            Reviewed
+          </label>
         </summary>
         <div class="report">${reportBody}</div>
       </details>

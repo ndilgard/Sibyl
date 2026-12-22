@@ -9,7 +9,7 @@ import {
 	type HistoryStore,
 	type ScanStatus,
 } from "../state/history-db.ts";
-import { getIncidents } from "../state/incident-store.ts";
+import { getIncidents, updateIncident } from "../state/incident-store.ts";
 import {
 	addWhitelistRule,
 	defaultWhitelistField,
@@ -213,6 +213,32 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 				return Response.json(
 					getIncidents(db, { limit: limit ? Number(limit) : undefined }),
 				);
+			}
+
+			if (
+				url.pathname.startsWith("/api/incidents/") &&
+				url.pathname.endsWith("/review") &&
+				req.method === "POST"
+			) {
+				const id = url.pathname.slice(
+					"/api/incidents/".length,
+					-"/review".length,
+				);
+				const body = (await req.json()) as { reviewed?: boolean };
+				if (typeof body.reviewed !== "boolean") {
+					return Response.json(
+						{ error: "reviewed (boolean) is required" },
+						{ status: 400 },
+					);
+				}
+				const updated = updateIncident(db, id, { reviewed: body.reviewed });
+				if (!updated) {
+					return Response.json(
+						{ error: "incident not found" },
+						{ status: 404 },
+					);
+				}
+				return Response.json(updated);
 			}
 
 			if (url.pathname === "/api/whitelist" && req.method === "GET") {
