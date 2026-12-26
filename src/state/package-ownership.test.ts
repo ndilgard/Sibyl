@@ -3,8 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	checkPackageUpgradeExplanation,
 	isPlausiblePath,
 	parseOwningPackage,
+	parsePacmanOwningPackage,
+	wasPackagePacmanRecentlyUpgraded,
 	wasPackageRecentlyUpgraded,
 } from "./package-ownership.ts";
 
@@ -135,5 +138,129 @@ describe("wasPackageRecentlyUpgraded", () => {
 		expect(() =>
 			wasPackageRecentlyUpgraded("coreutils", 10, join(dir, "missing.log")),
 		).toThrow();
+	});
+});
+
+describe("parsePacmanOwningPackage", () => {
+	test("parses pacman -Qo's 'is owned by' output", () => {
+		expect(
+			parsePacmanOwningPackage("/usr/bin/curl is owned by curl 8.24.0-1"),
+		).toBe("curl");
+	});
+
+	test("returns null for output that doesn't look like 'is owned by'", () => {
+		expect(parsePacmanOwningPackage("error: No package owns /foo")).toBeNull();
+	});
+
+	test("returns null for empty output", () => {
+		expect(parsePacmanOwningPackage("")).toBeNull();
+	});
+});
+
+describe("wasPackagePacmanRecentlyUpgraded", () => {
+	let dir: string;
+	let logPath: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "hids-pacman-log-test-"));
+		logPath = join(dir, "pacman.log");
+	});
+
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	function isoOffset(daysAgo: number): string {
+		return new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000).toISOString();
+	}
+
+	test("true when the package was upgraded within the grace window", () => {
+		writeFileSync(
+			logPath,
+			`[${isoOffset(1)}] [ALPM] upgraded curl (8.10.1-1 -> 8.11.0-1)\n`,
+		);
+		expect(wasPackagePacmanRecentlyUpgraded("curl", 10, logPath)).toBe(true);
+	});
+
+	test("true when the package was freshly installed within the grace window", () => {
+		writeFileSync(
+			logPath,
+			`[${isoOffset(1)}] [ALPM] installed yay (13.1.1-1)\n`,
+		);
+		expect(wasPackagePacmanRecentlyUpgraded("yay", 10, logPath)).toBe(true);
+	});
+
+	test("false when the upgrade is older than the grace window", () => {
+		writeFileSync(
+			logPath,
+			`[${isoOffset(30)}] [ALPM] upgraded curl (8.10.1-1 -> 8.11.0-1)\n`,
+		);
+		expect(wasPackagePacmanRecentlyUpgraded("curl", 10, logPath)).toBe(false);
+	});
+
+	test("false when the package is never mentioned", () => {
+		writeFileSync(
+			logPath,
+			`[${isoOffset(1)}] [ALPM] upgraded systemd (259.5-1 -> 260.1-1)\n`,
+		);
+		expect(wasPackagePacmanRecentlyUpgraded("curl", 10, logPath)).toBe(false);
+	});
+
+	test("ignores non-upgrade/install ALPM lines (e.g. scriptlet/hook noise)", () => {
+		writeFileSync(
+			logPath,
+			[
+				`[${isoOffset(1)}] [ALPM-SCRIPTLET] ==> depmod 7.3.11-arch1-2`,
+				`[${isoOffset(1)}] [ALPM] running 'dbus-reload.hook'...`,
+				"",
+			].join("\n"),
+		);
+		expect(wasPackagePacmanRecentlyUpgraded("curl", 10, logPath)).toBe(false);
+	});
+
+	test("throws when the log file doesn't exist (fail-safe: caller must not treat as false)", () => {
+		expect(() =>
+			wasPackagePacmanRecentlyUpgraded("curl", 10, join(dir, "missing.log")),
+		).toThrow();
+	});
+});
+
+describe("checkPackageUpgradeExplanation", () => {
+	test("explained when the lookup finds an owner that was recently upgraded", () => {
+		const result = checkPackageUpgradeExplanation("/usr/bin/curl", 10, {
+			ownerOf: () => "curl",
+			wasRecentlyUpgraded: () => true,
+		});
+		expect(result).toEqual({ explained: true, package: "curl" });
+	});
+
+	test("not explained when the owner wasn't recently upgraded", () => {
+		const result = checkPackageUpgradeExplanation("/usr/bin/curl", 10, {
+			ownerOf: () => "curl",
+			wasRecentlyUpgraded: () => false,
+		});
+		expect(result).toEqual({ explained: false, package: "curl" });
+	});
+
+	test("not explained, and no package name, when nothing owns the path", () => {
+		const result = checkPackageUpgradeExplanation(
+			"/home/nate/.ssh/id_ed25519",
+			10,
+			{
+				ownerOf: () => null,
+				wasRecentlyUpgraded: () => false,
+			},
+		);
+		expect(result).toEqual({ explained: false, package: null });
+	});
+
+	test("fails safe (not explained) when the lookup throws", () => {
+		const result = checkPackageUpgradeExplanation("/usr/bin/curl", 10, {
+			ownerOf: () => {
+				throw new Error("pacman not found");
+			},
+			wasRecentlyUpgraded: () => true,
+		});
+		expect(result).toEqual({ explained: false, package: null });
 	});
 });

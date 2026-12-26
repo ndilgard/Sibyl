@@ -134,6 +134,52 @@ describe("fim scanNow", () => {
 		expect(alerts[0]!.summary).toContain("Trusted process binary removed");
 	});
 
+	test("a trusted-process binary's content changing, explained by a package upgrade, is a warning not critical", async () => {
+		const path = join(watchDir, "trusted-app");
+		writeFileSync(path, "binary contents");
+		ctx.config = config({ watchTrustedProcessBinaries: true });
+		writeFileSync(
+			join(dataDir, "outbound-first-seen.json"),
+			JSON.stringify({ [path]: { firstSeenAt: "2026-01-01T00:00:00.000Z" } }),
+		);
+		ctx.packageLookup = {
+			ownerOf: () => "curl",
+			wasRecentlyUpgraded: () => true,
+		};
+		const fim = createFimModule(ctx);
+		await fim.scanNow(); // baseline includes trusted-app
+		writeFileSync(path, "updated binary contents");
+		await fim.scanNow();
+		const alerts = getAlerts(ctx.db, { module: "fim" });
+		expect(alerts).toHaveLength(1);
+		expect(alerts[0]!.severity).toBe("warning");
+		expect(alerts[0]!.summary).toContain(
+			"explained by a recent package upgrade of curl",
+		);
+	});
+
+	test("a trusted-process binary's content changing, with no package explanation, stays critical", async () => {
+		const path = join(watchDir, "trusted-app");
+		writeFileSync(path, "binary contents");
+		ctx.config = config({ watchTrustedProcessBinaries: true });
+		writeFileSync(
+			join(dataDir, "outbound-first-seen.json"),
+			JSON.stringify({ [path]: { firstSeenAt: "2026-01-01T00:00:00.000Z" } }),
+		);
+		ctx.packageLookup = {
+			ownerOf: () => null,
+			wasRecentlyUpgraded: () => false,
+		};
+		const fim = createFimModule(ctx);
+		await fim.scanNow(); // baseline includes trusted-app
+		writeFileSync(path, "updated binary contents");
+		await fim.scanNow();
+		const alerts = getAlerts(ctx.db, { module: "fim" });
+		expect(alerts).toHaveLength(1);
+		expect(alerts[0]!.severity).toBe("critical");
+		expect(alerts[0]!.summary).toContain("possible tampering");
+	});
+
 	test("an unchanged file never alerts across repeated scans", async () => {
 		writeFileSync(join(watchDir, "stable.txt"), "same forever");
 		const fim = createFimModule(ctx);

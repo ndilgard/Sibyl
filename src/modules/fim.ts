@@ -10,6 +10,11 @@ import {
 import { join } from "node:path";
 import { upsertScanStatus } from "../state/history-db.ts";
 import { readJson, writeJsonAtomic } from "../state/json-store.ts";
+import {
+	checkPackageUpgradeExplanation,
+	createPackageLookup,
+	type PackageLookup,
+} from "../state/package-ownership.ts";
 import type { Module, ModuleContext } from "./types.ts";
 
 interface FileRecord {
@@ -92,6 +97,8 @@ function getTrustedProcessPaths(dataDir: string): string[] {
 
 export function createFimModule(ctx: ModuleContext): Module {
 	const { config, db, recorder } = ctx;
+	const packageLookup: PackageLookup =
+		ctx.packageLookup ?? createPackageLookup();
 	const baselinePath = `${config.dataDir}/baseline-fim.json`;
 	const watchers: FSWatcher[] = [];
 	const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -190,14 +197,26 @@ export function createFimModule(ctx: ModuleContext): Module {
 					});
 				} else if (oldBaseline[path]!.hash !== newBaseline[path]!.hash) {
 					if (trustedPathSet.has(path)) {
+						// A trusted binary's content changing is routinely just a package manager
+						// (pacman on Ixalan, dpkg/apt on rama/OMV) upgrading it in place — same
+						// explain-away as process.ts's deleted-binary check, just applied to a
+						// content-hash change instead of an unlinked file.
+						const upgradeCheck = checkPackageUpgradeExplanation(
+							path,
+							config.process.packageUpgradeGraceDays,
+							packageLookup,
+						);
 						recorder.record({
 							module: "fim",
-							severity: "critical",
-							summary: `Trusted process binary changed since last verified — possible tampering: ${path}`,
+							severity: upgradeCheck.explained ? "warning" : "critical",
+							summary: upgradeCheck.explained
+								? `Trusted process binary changed — explained by a recent package upgrade of ${upgradeCheck.package}: ${path}`
+								: `Trusted process binary changed since last verified — possible tampering: ${path}`,
 							detail: {
 								path,
 								previous: oldBaseline[path],
 								current: newBaseline[path],
+								packageUpgrade: upgradeCheck,
 							},
 						});
 					} else {

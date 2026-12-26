@@ -1,12 +1,14 @@
 import { readFileSync } from "node:fs";
 
 /**
- * Shared dpkg/apt lookups: "does an installed package own this path" and "was that package
- * upgraded recently". Used by two callers — agent/triage.ts's `check_package_ownership` tool
- * (shows the model whether/which package owns a suspicious path) and modules/process.ts's
- * deleted-binary pre-filter (needs the same ownership check, plus the recency check, to explain
- * away the routine "process holds an fd to a binary an apt upgrade just unlinked" false-positive
- * shape) — one dpkg/apt-log-reading implementation, not two.
+ * Shared package-manager lookups: "does an installed package own this path" and "was that
+ * package upgraded recently". Backed by dpkg/apt on Debian-family hosts (rama/OMV) and by pacman
+ * on Arch hosts (Ixalan) — createPackageLookup() picks whichever is present at startup. Used by
+ * three callers — agent/triage.ts's `check_package_ownership` tool (shows the model whether/which
+ * package owns a suspicious path), modules/process.ts's deleted-binary pre-filter, and
+ * modules/fim.ts's trusted-binary-changed check (all three need the same ownership check, plus
+ * the recency check, to explain away a routine package-manager update as something other than
+ * tampering) — one package-manager-reading implementation per distro, not duplicated per caller.
  */
 
 /** Sanity check before a path reaches `Bun.spawnSync(["dpkg", "-S", path])` — not primarily a
@@ -109,21 +111,131 @@ export function wasPackageRecentlyUpgraded(
 	return false;
 }
 
+const DEFAULT_PACMAN_LOG = "/var/log/pacman.log";
+
+export interface PacmanQueryResult {
+	owned: boolean;
+	/** Raw, trimmed `pacman -Qo` stdout when owned; empty string when not. */
+	rawOutput: string;
+}
+
+/** Runs `pacman -Qo <path>` and reports whether some installed package owns it, plus the raw
+ * output for display. Caller is responsible for validating `path` first (see isPlausiblePath) —
+ * this function shells out unconditionally. */
+export function queryPacmanOwner(path: string): PacmanQueryResult {
+	const result = Bun.spawnSync(["pacman", "-Qo", path], { timeout: 10_000 });
+	if (result.exitCode !== 0) return { owned: false, rawOutput: "" };
+	return { owned: true, rawOutput: result.stdout.toString().trim() };
+}
+
+/** Parses the owning package name out of `pacman -Qo`'s output, e.g.
+ * "/usr/bin/curl is owned by curl 8.24.0-1" -> "curl". Returns null if the output doesn't look
+ * like pacman's expected "<path> is owned by <pkg> <version>" shape. */
+export function parsePacmanOwningPackage(rawOutput: string): string | null {
+	const match = rawOutput.match(/is owned by (\S+)/);
+	return match?.[1] ?? null;
+}
+
+/** Whether `pkg` appears in an "upgraded"/"installed" ALPM line of `/var/log/pacman.log` timed
+ * within the last `graceDays` days. Same deliberately-simple recency semantics as
+ * wasPackageRecentlyUpgraded (see that function's doc comment) — just parsing pacman's log format
+ * instead of apt's. pacman writes one line per transaction, each already timestamped
+ * (`[2026-12-22T09:31:41-0500] [ALPM] upgraded curl (8.10.1-1 -> 8.11.0-1)`), so there's no
+ * separate "entry" grouping to do — each matching line stands alone.
+ *
+ * Throws if the log can't be read at all (missing, permission denied) — same fail-safe contract:
+ * a lookup failure is never evidence of benignity. */
+export function wasPackagePacmanRecentlyUpgraded(
+	pkg: string,
+	graceDays: number,
+	logPath: string = DEFAULT_PACMAN_LOG,
+): boolean {
+	const content = readFileSync(logPath, "utf-8");
+	const cutoff = Date.now() - graceDays * MS_PER_DAY;
+	const lineRe = /^\[([^\]]+)\] \[ALPM\] (?:upgraded|installed) (\S+)/gm;
+
+	for (const lineMatch of content.matchAll(lineRe)) {
+		const [, tsRaw, matchedPkg] = lineMatch;
+		if (matchedPkg !== pkg) continue;
+		const ts = new Date(tsRaw ?? "").getTime();
+		if (!Number.isNaN(ts) && ts >= cutoff) return true;
+	}
+	return false;
+}
+
 export interface PackageLookup {
 	/** Owning package name for `path`, or null if no installed package owns it (or the path isn't
-	 * plausible). Throws if the underlying `dpkg` call itself fails unexpectedly (not merely "no
-	 * match", which returns null) — callers must treat a throw as inconclusive, not as "unowned". */
+	 * plausible). Throws if the underlying package-manager call itself fails unexpectedly (not
+	 * merely "no match", which returns null) — callers must treat a throw as inconclusive, never
+	 * as "unowned". */
 	ownerOf(path: string): string | null;
-	/** See wasPackageRecentlyUpgraded — throws under the same fail-safe conditions. */
+	/** See wasPackageRecentlyUpgraded/wasPackagePacmanRecentlyUpgraded — throws under the same
+	 * fail-safe conditions. */
 	wasRecentlyUpgraded(pkg: string, graceDays: number): boolean;
 }
 
-/** The real, system-calling implementation — shells out to `dpkg` and reads
- * `/var/log/apt/history.log`, matching this codebase's existing convention of shelling out to
- * system tools for facts it doesn't want to reimplement (network.ts's `ss`, auth.ts's
- * `journalctl`, triage.ts's `whois`). Kept separate from callers so tests can inject a fake
- * instead of touching the real filesystem/binaries. */
+export interface PackageUpgradeCheck {
+	/** True when the path is package-owned AND that package was upgraded within the configured
+	 * grace window — the only case that downgrades a finding. */
+	explained: boolean;
+	/** The owning package name, if any was found (independent of `explained` — set even when the
+	 * package wasn't recently upgraded, purely for dashboard/triage visibility). */
+	package: string | null;
+}
+
+/**
+ * Explains away the routine "a package-manager upgrade touched a binary we're watching, and that
+ * change looks identical to tampering" shape — originally built for process.ts's deleted-binary
+ * check (apt/dpkg unlinking a still-running binary), reused by fim.ts's trusted-binary-changed
+ * check (pacman replacing a trusted binary's contents in place) since both are the same question:
+ * "did an installed package explain this change, recently".
+ *
+ * Deliberately a SIMPLE recency check ("was the owning package upgraded within the last N days"),
+ * not precise correlation between the change and the package manager's own transaction timestamp
+ * — that was discussed and rejected as too fragile (mtimes get smudged by hardlinks/atomic-rename
+ * package managers use, clock skew, etc). See wasRecentlyUpgraded for the exact recency semantics.
+ *
+ * Fail-safe by construction: not package-owned, not recently upgraded, and the lookup itself
+ * throwing (package manager missing, log missing/unreadable, anything unexpected) all fall
+ * through to `explained: false` here — a lookup failure is never treated as evidence of
+ * benignity, only a clean positive match ever downgrades the finding.
+ */
+export function checkPackageUpgradeExplanation(
+	path: string,
+	graceDays: number,
+	lookup: PackageLookup,
+): PackageUpgradeCheck {
+	try {
+		const pkg = lookup.ownerOf(path);
+		if (!pkg) return { explained: false, package: null };
+		return {
+			explained: lookup.wasRecentlyUpgraded(pkg, graceDays),
+			package: pkg,
+		};
+	} catch {
+		return { explained: false, package: null };
+	}
+}
+
+/** The real, system-calling implementation. Picks pacman when present (Ixalan, Arch) and falls
+ * back to dpkg/apt otherwise (rama/OMV, Debian) — checked once at construction via `Bun.which`,
+ * matching this codebase's existing convention of shelling out to system tools for facts it
+ * doesn't want to reimplement (network.ts's `ss`, auth.ts's `journalctl`, triage.ts's `whois`).
+ * Kept separate from callers so tests can inject a fake instead of touching the real filesystem/
+ * binaries. */
 export function createPackageLookup(): PackageLookup {
+	if (Bun.which("pacman")) {
+		return {
+			ownerOf(path) {
+				if (!isPlausiblePath(path)) return null;
+				const { owned, rawOutput } = queryPacmanOwner(path);
+				return owned ? parsePacmanOwningPackage(rawOutput) : null;
+			},
+			wasRecentlyUpgraded(pkg, graceDays) {
+				return wasPackagePacmanRecentlyUpgraded(pkg, graceDays);
+			},
+		};
+	}
 	return {
 		ownerOf(path) {
 			if (!isPlausiblePath(path)) return null;
