@@ -79,25 +79,23 @@ A safer middle ground: the triage agent drafts a specific recommended response (
 signed-link click-to-confirm pattern already used for whitelist-confirm. Gets the "automated
 response" capability recruiters look for without ever letting the LLM take action on its own.
 
-## 8. Scheduled hunt mode
+## 8. Scheduled hunt mode — SCOPED
 
 Every existing module (and the correlation/triage layer above) is reactive — it only reasons
 about things that already tripped a detection. A hunt mode would run on a schedule (e.g. nightly)
 and have the triage agent proactively query historical data/baselines for anomalies that never
 crossed an alert threshold on their own — the "go looking" complement to "wait for something to
-trip." Bigger lift than 6 or 7 since it needs a baseline/history store to query against rather
-than reacting to a single event; lower priority until the reactive path is mature.
+trip."
 
-**Open design question, not yet decided:** how the agent judges "anomaly" once the history store
-exists. Two options, not both at once:
-- **LLM-judged** (same pattern as today's event-triggered triage, just run on a schedule instead)
-  — smaller lift, reuses existing tooling/fail-safe contract.
-- **Statistical anomaly scoring** (baseline normal behavior, flag deviation via z-scores/clustering
-  on process/network features) — bigger lift, needs feature engineering and tuning, and risks the
-  same false-positive spiral the rule-based modules already fight if not tuned carefully.
+**Decided 2026-12-24:** LLM-judged (not statistical anomaly scoring — smaller lift, reuses
+existing tooling/fail-safe contract), and **no new history/time-series store needed** — a spike
+confirmed the agent can reason over existing data (`alerts.jsonl`, current baselines, whitelist
+rules) as long as it's pruned before reaching the model, not raw-dumped (41,911-entry network
+baseline + 21,648 alerts blew the token budget on the first attempt; a pruned second attempt
+succeeded and found 6 real findings, ~$0.075/run). Full design, spike results, and build order in
+`~/.claude/plans/hids-scheduled-hunt-mode.md` — read that back before starting, don't re-derive.
 
-Start with LLM-judged when this item's turn comes. Only add statistical scoring later if LLM-judged
-proves too noisy or misses things a human would catch — don't build both up front.
+Not started yet.
 
 ## 9. Whitelist prefix matching — SCOPED
 
