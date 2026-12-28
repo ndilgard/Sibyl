@@ -1,5 +1,6 @@
 {
   "dataDir": "/mnt/omv/HIDS",
+  "backupDataDir": "/mnt/omv_backups/HIDS",
   "gmailEnvPath": "/home/nate/Claude_Code/Projects/HAL/hal-skeleton/credentials/gmail-smtp.env",
   "web": {
     "host": "127.0.0.1",

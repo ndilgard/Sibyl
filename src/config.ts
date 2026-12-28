@@ -4,6 +4,11 @@ import { join } from "node:path";
 
 export interface HidsConfig {
 	dataDir: string;
+	/** Secondary NAS location to fall back to when dataDir isn't reachable at startup (e.g. the
+	 * primary OMV share's filesystem is down). This is an existing NAS-side mirror of dataDir, not
+	 * a scratch directory — see daemon.ts's waitForDataDir() for the fallback order. Optional:
+	 * leave unset to go straight from primary to the /tmp/hids-fallback last resort. */
+	backupDataDir?: string;
 	gmailEnvPath: string;
 	web: { host: string; port: number };
 	fim: {
@@ -145,6 +150,7 @@ export function loadConfig(): HidsConfig {
 	const raw = JSON.parse(readFileSync(path, "utf-8")) as HidsConfig;
 
 	raw.dataDir = process.env.HIDS_DATA_DIR ?? raw.dataDir;
+	raw.backupDataDir = process.env.HIDS_BACKUP_DATA_DIR ?? raw.backupDataDir;
 	raw.gmailEnvPath = process.env.HIDS_GMAIL_ENV_PATH ?? raw.gmailEnvPath;
 	raw.fim.watchPaths = raw.fim.watchPaths.map(expandHome);
 
