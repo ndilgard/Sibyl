@@ -43,7 +43,7 @@ Module/severity/text filters over Recent Alerts and Suppressed Events, re-render
 from already-fetched data (`86ac173`). Bulk select + whitelist/unwhitelist actions and the
 Suppressed Events audit view (`2236d28`, `1abf59e`) came out of this same round of dashboard work.
 
-## 6. Cross-module correlation + investigation report generator — SCOPED
+## 6. Cross-module correlation + investigation report generator — DONE
 
 Right now each module fires alerts independently and the triage agent reasons about them one at
 a time. A related set of signals across modules — a FIM change followed seconds later by a new
@@ -56,18 +56,21 @@ detection-engineering job postings (case documentation, timeline reconstruction,
 indexing) — also the single most direct way to make Sibyl demonstrate end-to-end investigative
 reasoning, not just alert-and-forward.
 
-**Scoped 2026-10-27, IN PROGRESS.** Full design (correlation logic, time window, trigger,
-storage, email surfacing, build order) in `~/.claude/plans/hids-cross-module-correlation.md` —
-read that back before continuing, don't re-derive.
-
-Steps 1-5 done (2026-11-12): `src/state/identifiers.ts`, `src/state/correlate.ts` (union-find
+Steps 1-5 (2026-11-12): `src/state/identifiers.ts`, `src/state/correlate.ts` (union-find
 grouping so an incident can chain through more than one shared identifier), and
 `src/state/incident-store.ts` (append-only JSONL, mirrors `triage-store.ts`) all built and
-tested, plus `src/agent/triage.ts` now has `runIncidentReportConversation()` — turns a
-correlated `Incident` + its alerts into a three-section (timeline/evidence/narrative) report
-using the same tools and fail-safe contract as per-alert triage. 38 tests passing total across
-this item. Next: step 6, wire correlation into the triage cycle + new "Investigation Report"
-email template.
+tested, plus `src/agent/triage.ts` got `runIncidentReportConversation()` — turns a correlated
+`Incident` + its alerts into a three-section (timeline/evidence/narrative) report using the same
+tools and fail-safe contract as per-alert triage.
+
+Steps 6-7 (`f732cc2`, 2026-11-15): `correlateAndReport()` wired into `createTriageModule`'s
+`scanNow()` cycle — runs after the per-alert pass, skips alerts already folded into a recorded
+incident, generates the report, builds and sends the Investigation Report email via
+`buildIncidentReportEmail()`, marks the incident `emailed`. Fail-safe on report-generation
+failure: records `status: "unreviewed"` with the error as the report text rather than dropping
+the incident. Refined since with same-module flood grouping (`cea1608`) and readable alert
+formatting (`81370f2`). The reviewed-checkbox + bulk-select dashboard work on
+`incident-reviewed-checkbox` (2026-12-28) is the UI layer on top of this.
 
 ## 7. Human-confirmed response recommendations
 
