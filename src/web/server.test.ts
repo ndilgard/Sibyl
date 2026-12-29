@@ -10,7 +10,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executeRecommendedAction } from "./server.ts";
+import {
+	DashboardPasswordNotConfigured,
+	executeRecommendedAction,
+	loadDashboardPassword,
+} from "./server.ts";
 
 /**
  * Covers executeRecommendedAction directly rather than through Bun.serve — this project has no
@@ -336,5 +340,38 @@ describe("hids-kill-pid.sh", () => {
 		const { exitCode, stderr } = run("999999");
 		expect(exitCode).not.toBe(0);
 		expect(stderr).toContain("is not running");
+	});
+});
+
+describe("loadDashboardPassword", () => {
+	test("throws DashboardPasswordNotConfigured when the file doesn't exist", () => {
+		const path = `${tmpdir()}/hids-dashboard-env-does-not-exist-${Date.now()}`;
+		expect(() => loadDashboardPassword(path)).toThrow(
+			DashboardPasswordNotConfigured,
+		);
+	});
+
+	test("throws when the file exists but is missing the hash/salt keys", () => {
+		const dir = mkdtempSync(join(tmpdir(), "hids-dashboard-env-"));
+		const path = join(dir, "dashboard.env");
+		writeFileSync(path, "SOME_OTHER_KEY=value\n");
+		expect(() => loadDashboardPassword(path)).toThrow(
+			DashboardPasswordNotConfigured,
+		);
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("reads a well-formed hash/salt pair", () => {
+		const dir = mkdtempSync(join(tmpdir(), "hids-dashboard-env-"));
+		const path = join(dir, "dashboard.env");
+		writeFileSync(
+			path,
+			"DASHBOARD_PASSWORD_HASH=abc123\nDASHBOARD_PASSWORD_SALT=def456\n",
+		);
+		expect(loadDashboardPassword(path)).toEqual({
+			hash: "abc123",
+			salt: "def456",
+		});
+		rmSync(dir, { recursive: true, force: true });
 	});
 });

@@ -171,7 +171,15 @@
 </style>
 </head>
 <body>
-  <h1>Sibyl Dashboard</h1>
+  <div style="display:flex;align-items:center;justify-content:space-between">
+    <h1>Sibyl Dashboard</h1>
+    <!-- False positive: static HTML in a Bun app, no Django anywhere in the stack. No CSRF
+    token needed either way — the session cookie is SameSite=Strict, so a cross-site page can't
+    get it sent along with a forged POST, and the worst a forged /logout would do is log the
+    user out, not mutate anything. -->
+    <!-- nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -->
+    <form method="POST" action="/logout"><button type="submit">Log out</button></form>
+  </div>
   <div id="liveness-banner" class="banner liveness ok">Loading…</div>
   <div id="banner" class="banner clear">Loading…</div>
   <div id="remote-banner" class="banner remote unknown" style="display:none"></div>
@@ -517,15 +525,24 @@ async function bulkDeleteWhitelist() {
 }
 
 async function refresh() {
-  const [status, alerts, remote, liveness, whitelist, suppressed, incidents] = await Promise.all([
-    fetch('/api/status').then(r => r.json()),
-    fetch('/api/alerts?limit=50').then(r => r.json()),
-    fetch('/api/heartbeat-remote').then(r => r.json()),
-    fetch('/api/liveness').then(r => r.json()),
-    fetch('/api/whitelist').then(r => r.json()),
-    fetch('/api/alerts?suppressed=true&limit=100').then(r => r.json()),
-    fetch('/api/incidents?limit=50').then(r => r.json()),
+  const responses = await Promise.all([
+    fetch('/api/status'),
+    fetch('/api/alerts?limit=50'),
+    fetch('/api/heartbeat-remote'),
+    fetch('/api/liveness'),
+    fetch('/api/whitelist'),
+    fetch('/api/alerts?suppressed=true&limit=100'),
+    fetch('/api/incidents?limit=50'),
   ]);
+  // The session cookie renews on every authenticated request, so this should only ever fire if
+  // the tab was left open with nothing fetched for the full 30-day window — but if it does,
+  // reload to the login page rather than silently rendering an empty/broken dashboard.
+  if (responses.some(r => r.status === 401)) {
+    window.location.href = '/login';
+    return;
+  }
+  const [status, alerts, remote, liveness, whitelist, suppressed, incidents] =
+    await Promise.all(responses.map(r => r.json()));
   alertsById = new Map(alerts.map(a => [a.id, a]));
   suppressedById = new Map(suppressed.map(a => [a.id, a]));
   incidentsById = new Map(incidents.map(i => [i.id, i]));

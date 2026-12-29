@@ -95,12 +95,15 @@ Both read the same plain JSON/JSONL files in `dataDir`, which tolerate concurren
 | `hids alerts [--since] [--module]` | List recorded alerts |
 | `hids config` | Print resolved config |
 | `hids test-email` | Send a test alert email |
+| `hids set-dashboard-password` | Set/change the dashboard login password (prompts interactively) — required once before the dashboard will start |
 | `hids daemon` | Run the foreground daemon (what systemd execs) |
 | `hids start` / `stop` / `restart` | Thin wrappers around `systemctl --user` |
 
-Dashboard: `http://<lan-ip>:8787`, served by `hids-dashboard.service` (LAN-reachable, no auth — a
-deliberate assumption for a single-user home network with no port-forward to the internet). Runs
-independently of `hids.service` — see above.
+Dashboard: `http://<lan-ip>:8787`, served by `hids-dashboard.service`, password-protected (set via
+`hids set-dashboard-password` — prompts interactively, never echoed or logged). A signed session
+cookie keeps you logged in for 30 days, renewed on every visit. Still plain HTTP, no TLS — a
+deliberate assumption for a single-user home network with no port-forward to the internet; add
+TLS first if that ever changes. Runs independently of `hids.service` — see above.
 
 Alert emails include a link to the dashboard and, for whitelistable findings (`network`/`fim`/
 `process`), a one-click "Whitelist" link — signed per-alert (`src/web/link-auth.ts`) so it can't
@@ -119,8 +122,10 @@ turns out too broad can be reviewed and undone instead of silently hiding histor
 
 `config/hids.config.json` (copy from `config/hids.config.json.example`). Key fields: `dataDir`
 (defaults to `/mnt/omv/HIDS`, override via `HIDS_DATA_DIR`), `gmailEnvPath` (defaults to
-`credentials/gmail-smtp.env`, override via `HIDS_GMAIL_ENV_PATH`), and
-per-module intervals/thresholds.
+`credentials/gmail-smtp.env`, override via `HIDS_GMAIL_ENV_PATH`),
+`dashboardPasswordEnvPath` (defaults to `credentials/dashboard.env`, override via
+`HIDS_DASHBOARD_PASSWORD_ENV_PATH` — see `hids set-dashboard-password` above), and per-module
+intervals/thresholds.
 
 ## Known limits
 
@@ -132,5 +137,5 @@ per-module intervals/thresholds.
   apt within N days" recency check — not precise correlation with the deletion event itself
   (deliberately rejected as too fragile; see `checkPackageUpgradeExplanation` in
   `src/modules/process.ts`).
-- Dashboard has no auth and binds to `0.0.0.0` (LAN-reachable) — fine for a trusted home network,
-  but don't port-forward it to the internet without adding real auth first.
+- Dashboard requires a password (see above) but binds to `0.0.0.0` over plain HTTP, no TLS —
+  fine for a trusted home network, but add TLS before ever port-forwarding it to the internet.

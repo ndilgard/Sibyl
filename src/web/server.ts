@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadEnv } from "../alert/email.ts";
 import type { HidsConfig } from "../config.ts";
 import { isValidIp } from "../modules/network.ts";
 import {
@@ -27,6 +28,13 @@ import {
 	signAlertToken,
 	verifyAlertToken,
 } from "./link-auth.ts";
+import {
+	clearSessionCookieHeader,
+	getOrCreateSessionSecret,
+	isAuthenticated,
+	sessionCookieHeader,
+	verifyPassword,
+} from "./session-auth.ts";
 
 /** Exported for reuse by policy.ts's HTML alert emails — same escaping need, same rule: any
  * value that could contain attacker-influenced or AI-generated content must be escaped before
@@ -232,6 +240,50 @@ function errorPage(status: number, message: string): Response {
 	);
 }
 
+export class DashboardPasswordNotConfigured extends Error {}
+
+/** Reads DASHBOARD_PASSWORD_HASH/DASHBOARD_PASSWORD_SALT from the KEY=VALUE credentials file —
+ * same loadEnv() shape as email.ts's Gmail credentials and triage.ts's Anthropic key. Throws
+ * rather than falling back to "no password" when missing: a dashboard that silently serves
+ * unauthenticated the moment a credentials file goes missing is worse than one that refuses to
+ * start, since the whole point of this file existing is to gate access. */
+export function loadDashboardPassword(path: string): {
+	hash: string;
+	salt: string;
+} {
+	if (!existsSync(path)) {
+		throw new DashboardPasswordNotConfigured(
+			`Dashboard password not set — ${path} doesn't exist. Run \`hids set-dashboard-password\` first.`,
+		);
+	}
+	const env = loadEnv(path);
+	const hash = env.DASHBOARD_PASSWORD_HASH;
+	const salt = env.DASHBOARD_PASSWORD_SALT;
+	if (!hash || !salt) {
+		throw new DashboardPasswordNotConfigured(
+			`${path} is missing DASHBOARD_PASSWORD_HASH or DASHBOARD_PASSWORD_SALT — re-run \`hids set-dashboard-password\`.`,
+		);
+	}
+	return { hash, salt };
+}
+
+function loginPage(error: boolean): string {
+	return `<!doctype html>
+<html><head><meta charset="utf-8"><title>Log in — HIDS</title>
+<style>body{font-family:system-ui,sans-serif;max-width:360px;margin:80px auto;padding:0 16px;color:#222}
+input{width:100%;padding:8px;font-size:1em;box-sizing:border-box;margin-top:4px}
+button{margin-top:16px;padding:8px 16px;font-size:1em;width:100%}
+.error{color:#b00020;font-size:0.9em;margin-top:8px}</style>
+</head><body>
+<h2>HIDS dashboard</h2>
+<form method="POST" action="/login">
+<label>Password<input type="password" name="password" autofocus></label>
+${error ? '<p class="error">Wrong password.</p>' : ""}
+<button type="submit">Log in</button>
+</form>
+</body></html>`;
+}
+
 /** Modules with a genuinely fixed, short poll interval — the only reliable signal that the
  * detection daemon (not just this dashboard process) is actually still alive and scanning. FIM's
  * reconcile pass is 15 minutes and only reruns on a config change or a real file event, and auth's
@@ -315,275 +367,345 @@ async function getRemoteHeartbeatStatus(config: HidsConfig): Promise<unknown> {
 }
 
 export function startDashboard(db: HistoryStore, config: HidsConfig) {
+	const { hash: passwordHash, salt: passwordSalt } = loadDashboardPassword(
+		config.dashboardPasswordEnvPath,
+	);
+	const sessionSecret = getOrCreateSessionSecret(db.dataDir);
+
+	// A one-time, HMAC-signed action-confirm link (whitelist, kill/block/quarantine) is its own
+	// independent security boundary — evidence-bound, single-use — and stays reachable without a
+	// login session so it still works from a phone that was never logged into the dashboard in a
+	// browser. /login itself obviously can't require being already logged in.
+	function isPublicRoute(pathname: string): boolean {
+		return (
+			pathname === "/login" ||
+			pathname === "/api/whitelist-confirm" ||
+			pathname === "/api/respond-confirm"
+		);
+	}
+
+	/** Everything that was the dashboard before login existed — unchanged, just extracted into
+	 * its own function so fetch() below can gate it with one auth check up front instead of
+	 * touching every individual route's return statement. */
+	async function routeRequest(req: Request, url: URL): Promise<Response> {
+		if (url.pathname === "/" || url.pathname === "/index.html") {
+			return new Response(readFileSync(INDEX_HTML_PATH, "utf-8"), {
+				// no-store: this page is actively iterated on and has no version/asset hash to
+				// bust a stale cache with — always serve the current file, not a cached one.
+				headers: {
+					"content-type": "text/html",
+					"cache-control": "no-store",
+				},
+			});
+		}
+
+		if (url.pathname === "/api/status") {
+			return Response.json(getScanStatus(db));
+		}
+
+		if (url.pathname === "/api/liveness") {
+			return Response.json(computeLiveness(getScanStatus(db)));
+		}
+
+		if (url.pathname === "/api/heartbeat-remote") {
+			return getRemoteHeartbeatStatus(config).then((data) =>
+				Response.json(data),
+			);
+		}
+
+		if (url.pathname === "/api/alerts") {
+			const since = url.searchParams.get("since") ?? undefined;
+			const module = url.searchParams.get("module") ?? undefined;
+			const limit = url.searchParams.get("limit");
+			const suppressed = url.searchParams.get("suppressed");
+			return Response.json(
+				getAlerts(db, {
+					since,
+					module,
+					limit: limit ? Number(limit) : undefined,
+					suppressed: suppressed === null ? undefined : suppressed === "true",
+				}),
+			);
+		}
+
+		if (url.pathname === "/api/incidents") {
+			const limit = url.searchParams.get("limit");
+			const incidents = getIncidents(db, {
+				limit: limit ? Number(limit) : undefined,
+			});
+			// Computed on the fly, never stored — same token the email link carries, just a
+			// second way to reach the identical verified /api/respond-confirm endpoint (one-
+			// time use, evidence-bound). This is strictly more disclosure than the email-only
+			// design (the token is now readable by anyone who can load this already-
+			// unauthenticated dashboard), which is exactly the tradeoff Nate chose when asking
+			// for a dashboard button on top of the email link, not instead of it.
+			const secret = getOrCreateLinkSecret(db.dataDir);
+			const withTokens = incidents.map((inc) => {
+				if (!inc.recommendedAction || inc.responseStatus !== "pending") {
+					return inc;
+				}
+				const { action, target } = inc.recommendedAction;
+				return {
+					...inc,
+					respondToken: signAlertToken(secret, `${inc.id}:${action}:${target}`),
+				};
+			});
+			return Response.json(withTokens);
+		}
+
+		if (
+			url.pathname.startsWith("/api/incidents/") &&
+			url.pathname.endsWith("/review") &&
+			req.method === "POST"
+		) {
+			const id = url.pathname.slice(
+				"/api/incidents/".length,
+				-"/review".length,
+			);
+			const body = (await req.json()) as { reviewed?: boolean };
+			if (typeof body.reviewed !== "boolean") {
+				return Response.json(
+					{ error: "reviewed (boolean) is required" },
+					{ status: 400 },
+				);
+			}
+			const updated = updateIncident(db, id, { reviewed: body.reviewed });
+			if (!updated) {
+				return Response.json({ error: "incident not found" }, { status: 404 });
+			}
+			return Response.json(updated);
+		}
+
+		if (url.pathname === "/api/whitelist" && req.method === "GET") {
+			return Response.json(getWhitelistRules(db));
+		}
+
+		if (url.pathname === "/api/whitelist" && req.method === "POST") {
+			const body = (await req.json()) as {
+				module?: string;
+				field?: string;
+				value?: string;
+				note?: string;
+			};
+			if (!body.module || !body.field || !body.value) {
+				return Response.json(
+					{ error: "module, field, and value are required" },
+					{ status: 400 },
+				);
+			}
+			const rule = addWhitelistRule(db, {
+				module: body.module,
+				field: body.field,
+				value: body.value,
+				note: body.note,
+			});
+			return Response.json(rule, { status: 201 });
+		}
+
+		if (url.pathname.startsWith("/api/whitelist/") && req.method === "DELETE") {
+			const id = url.pathname.slice("/api/whitelist/".length);
+			removeWhitelistRule(db, id);
+			return new Response(null, { status: 204 });
+		}
+
+		if (url.pathname === "/api/whitelist-confirm" && req.method === "GET") {
+			const id = url.searchParams.get("id");
+			const token = url.searchParams.get("token");
+			if (!id || !token) return errorPage(400, "Missing id or token.");
+			const secret = getOrCreateLinkSecret(db.dataDir);
+			if (!verifyAlertToken(secret, id, token)) {
+				return errorPage(403, "Invalid or expired link.");
+			}
+			const alert = getAlertById(db, id);
+			if (!alert) return errorPage(404, "Alert not found.");
+			return new Response(whitelistConfirmPage(alert, id, token), {
+				headers: { "content-type": "text/html" },
+			});
+		}
+
+		if (url.pathname === "/api/whitelist-confirm" && req.method === "POST") {
+			const form = await req.formData();
+			const id = form.get("id")?.toString();
+			const token = form.get("token")?.toString();
+			const field = form.get("field")?.toString();
+			const value = form.get("value")?.toString();
+			const note = form.get("note")?.toString() || undefined;
+			if (!id || !token || !field || !value) {
+				return errorPage(400, "Missing required fields.");
+			}
+			const secret = getOrCreateLinkSecret(db.dataDir);
+			if (!verifyAlertToken(secret, id, token)) {
+				return errorPage(403, "Invalid or expired link.");
+			}
+			const alert = getAlertById(db, id);
+			if (!alert) return errorPage(404, "Alert not found.");
+			const rule = addWhitelistRule(db, {
+				module: alert.module,
+				field,
+				value,
+				note,
+			});
+			return new Response(whitelistSuccessPage(rule), {
+				headers: { "content-type": "text/html" },
+			});
+		}
+
+		if (url.pathname === "/api/respond-confirm" && req.method === "GET") {
+			const id = url.searchParams.get("id");
+			const token = url.searchParams.get("token");
+			if (!id || !token) return errorPage(400, "Missing id or token.");
+			const incident = getIncidentById(db, id);
+			const action = incident?.recommendedAction;
+			if (!incident || !action) return errorPage(404, "Incident not found.");
+			if (incident.responseStatus !== "pending") {
+				return errorPage(
+					403,
+					"This link has already been used or is no longer current.",
+				);
+			}
+			const secret = getOrCreateLinkSecret(db.dataDir);
+			if (
+				!verifyAlertToken(
+					secret,
+					`${id}:${action.action}:${action.target}`,
+					token,
+				)
+			) {
+				return errorPage(403, "Invalid or expired link.");
+			}
+			return new Response(respondConfirmPage(incident, id, token), {
+				headers: { "content-type": "text/html" },
+			});
+		}
+
+		if (url.pathname === "/api/respond-confirm" && req.method === "POST") {
+			const form = await req.formData();
+			const id = form.get("id")?.toString();
+			const token = form.get("token")?.toString();
+			if (!id || !token) return errorPage(400, "Missing required fields.");
+			const incident = getIncidentById(db, id);
+			const action = incident?.recommendedAction;
+			if (!incident || !action) return errorPage(404, "Incident not found.");
+			if (incident.responseStatus !== "pending") {
+				return errorPage(
+					403,
+					"This link has already been used or is no longer current.",
+				);
+			}
+			const secret = getOrCreateLinkSecret(db.dataDir);
+			if (
+				!verifyAlertToken(
+					secret,
+					`${id}:${action.action}:${action.target}`,
+					token,
+				)
+			) {
+				return errorPage(403, "Invalid or expired link.");
+			}
+
+			updateIncident(db, id, { responseStatus: "confirmed" });
+			const result = await executeRecommendedAction(action);
+			if (result.ok) {
+				updateIncident(db, id, {
+					responseStatus: "executed",
+					respondedAt: new Date().toISOString(),
+				});
+				return new Response(
+					respondResultPage(
+						action.action === "kill_process"
+							? `Killed process ${action.target}.`
+							: action.action === "kill_by_exe_path"
+								? `Killed every process running ${action.target}.`
+								: action.action === "quarantine_file"
+									? `Quarantined ${action.target}.`
+									: `Blocked ${action.target} at the firewall.`,
+						true,
+					),
+					{ headers: { "content-type": "text/html" } },
+				);
+			}
+			updateIncident(db, id, {
+				responseStatus: "failed",
+				responseError: result.error,
+				respondedAt: new Date().toISOString(),
+			});
+			return new Response(respondResultPage(result.error, false), {
+				headers: { "content-type": "text/html" },
+			});
+		}
+
+		return new Response("Not found", { status: 404 });
+	}
+
 	const server = Bun.serve({
 		hostname: config.web.host,
 		port: config.web.port,
 		async fetch(req) {
 			const url = new URL(req.url);
 
-			if (url.pathname === "/" || url.pathname === "/index.html") {
-				return new Response(readFileSync(INDEX_HTML_PATH, "utf-8"), {
-					// no-store: this page is actively iterated on and has no version/asset hash to
-					// bust a stale cache with — always serve the current file, not a cached one.
+			if (url.pathname === "/login" && req.method === "GET") {
+				return new Response(loginPage(url.searchParams.get("error") === "1"), {
+					headers: { "content-type": "text/html" },
+				});
+			}
+
+			if (url.pathname === "/login" && req.method === "POST") {
+				const form = await req.formData();
+				const password = form.get("password")?.toString() ?? "";
+				if (!verifyPassword(password, passwordHash, passwordSalt)) {
+					return new Response(null, {
+						status: 303,
+						headers: { location: "/login?error=1" },
+					});
+				}
+				return new Response(null, {
+					status: 303,
 					headers: {
-						"content-type": "text/html",
-						"cache-control": "no-store",
+						location: "/",
+						"set-cookie": sessionCookieHeader(sessionSecret),
 					},
 				});
 			}
 
-			if (url.pathname === "/api/status") {
-				return Response.json(getScanStatus(db));
-			}
-
-			if (url.pathname === "/api/liveness") {
-				return Response.json(computeLiveness(getScanStatus(db)));
-			}
-
-			if (url.pathname === "/api/heartbeat-remote") {
-				return getRemoteHeartbeatStatus(config).then((data) =>
-					Response.json(data),
-				);
-			}
-
-			if (url.pathname === "/api/alerts") {
-				const since = url.searchParams.get("since") ?? undefined;
-				const module = url.searchParams.get("module") ?? undefined;
-				const limit = url.searchParams.get("limit");
-				const suppressed = url.searchParams.get("suppressed");
-				return Response.json(
-					getAlerts(db, {
-						since,
-						module,
-						limit: limit ? Number(limit) : undefined,
-						suppressed: suppressed === null ? undefined : suppressed === "true",
-					}),
-				);
-			}
-
-			if (url.pathname === "/api/incidents") {
-				const limit = url.searchParams.get("limit");
-				const incidents = getIncidents(db, {
-					limit: limit ? Number(limit) : undefined,
-				});
-				// Computed on the fly, never stored — same token the email link carries, just a
-				// second way to reach the identical verified /api/respond-confirm endpoint (one-
-				// time use, evidence-bound). This is strictly more disclosure than the email-only
-				// design (the token is now readable by anyone who can load this already-
-				// unauthenticated dashboard), which is exactly the tradeoff Nate chose when asking
-				// for a dashboard button on top of the email link, not instead of it.
-				const secret = getOrCreateLinkSecret(db.dataDir);
-				const withTokens = incidents.map((inc) => {
-					if (!inc.recommendedAction || inc.responseStatus !== "pending") {
-						return inc;
-					}
-					const { action, target } = inc.recommendedAction;
-					return {
-						...inc,
-						respondToken: signAlertToken(
-							secret,
-							`${inc.id}:${action}:${target}`,
-						),
-					};
-				});
-				return Response.json(withTokens);
-			}
-
-			if (
-				url.pathname.startsWith("/api/incidents/") &&
-				url.pathname.endsWith("/review") &&
-				req.method === "POST"
-			) {
-				const id = url.pathname.slice(
-					"/api/incidents/".length,
-					-"/review".length,
-				);
-				const body = (await req.json()) as { reviewed?: boolean };
-				if (typeof body.reviewed !== "boolean") {
-					return Response.json(
-						{ error: "reviewed (boolean) is required" },
-						{ status: 400 },
-					);
-				}
-				const updated = updateIncident(db, id, { reviewed: body.reviewed });
-				if (!updated) {
-					return Response.json(
-						{ error: "incident not found" },
-						{ status: 404 },
-					);
-				}
-				return Response.json(updated);
-			}
-
-			if (url.pathname === "/api/whitelist" && req.method === "GET") {
-				return Response.json(getWhitelistRules(db));
-			}
-
-			if (url.pathname === "/api/whitelist" && req.method === "POST") {
-				const body = (await req.json()) as {
-					module?: string;
-					field?: string;
-					value?: string;
-					note?: string;
-				};
-				if (!body.module || !body.field || !body.value) {
-					return Response.json(
-						{ error: "module, field, and value are required" },
-						{ status: 400 },
-					);
-				}
-				const rule = addWhitelistRule(db, {
-					module: body.module,
-					field: body.field,
-					value: body.value,
-					note: body.note,
-				});
-				return Response.json(rule, { status: 201 });
-			}
-
-			if (
-				url.pathname.startsWith("/api/whitelist/") &&
-				req.method === "DELETE"
-			) {
-				const id = url.pathname.slice("/api/whitelist/".length);
-				removeWhitelistRule(db, id);
-				return new Response(null, { status: 204 });
-			}
-
-			if (url.pathname === "/api/whitelist-confirm" && req.method === "GET") {
-				const id = url.searchParams.get("id");
-				const token = url.searchParams.get("token");
-				if (!id || !token) return errorPage(400, "Missing id or token.");
-				const secret = getOrCreateLinkSecret(db.dataDir);
-				if (!verifyAlertToken(secret, id, token)) {
-					return errorPage(403, "Invalid or expired link.");
-				}
-				const alert = getAlertById(db, id);
-				if (!alert) return errorPage(404, "Alert not found.");
-				return new Response(whitelistConfirmPage(alert, id, token), {
-					headers: { "content-type": "text/html" },
+			if (url.pathname === "/logout" && req.method === "POST") {
+				return new Response(null, {
+					status: 303,
+					headers: {
+						location: "/login",
+						"set-cookie": clearSessionCookieHeader(),
+					},
 				});
 			}
 
-			if (url.pathname === "/api/whitelist-confirm" && req.method === "POST") {
-				const form = await req.formData();
-				const id = form.get("id")?.toString();
-				const token = form.get("token")?.toString();
-				const field = form.get("field")?.toString();
-				const value = form.get("value")?.toString();
-				const note = form.get("note")?.toString() || undefined;
-				if (!id || !token || !field || !value) {
-					return errorPage(400, "Missing required fields.");
+			const publicRoute = isPublicRoute(url.pathname);
+			if (!publicRoute && !isAuthenticated(req, sessionSecret)) {
+				if (url.pathname.startsWith("/api/")) {
+					return Response.json({ error: "not authenticated" }, { status: 401 });
 				}
-				const secret = getOrCreateLinkSecret(db.dataDir);
-				if (!verifyAlertToken(secret, id, token)) {
-					return errorPage(403, "Invalid or expired link.");
-				}
-				const alert = getAlertById(db, id);
-				if (!alert) return errorPage(404, "Alert not found.");
-				const rule = addWhitelistRule(db, {
-					module: alert.module,
-					field,
-					value,
-					note,
-				});
-				return new Response(whitelistSuccessPage(rule), {
-					headers: { "content-type": "text/html" },
+				return new Response(null, {
+					status: 303,
+					headers: { location: "/login" },
 				});
 			}
 
-			if (url.pathname === "/api/respond-confirm" && req.method === "GET") {
-				const id = url.searchParams.get("id");
-				const token = url.searchParams.get("token");
-				if (!id || !token) return errorPage(400, "Missing id or token.");
-				const incident = getIncidentById(db, id);
-				const action = incident?.recommendedAction;
-				if (!incident || !action) return errorPage(404, "Incident not found.");
-				if (incident.responseStatus !== "pending") {
-					return errorPage(
-						403,
-						"This link has already been used or is no longer current.",
-					);
-				}
-				const secret = getOrCreateLinkSecret(db.dataDir);
-				if (
-					!verifyAlertToken(
-						secret,
-						`${id}:${action.action}:${action.target}`,
-						token,
-					)
-				) {
-					return errorPage(403, "Invalid or expired link.");
-				}
-				return new Response(respondConfirmPage(incident, id, token), {
-					headers: { "content-type": "text/html" },
-				});
+			const response = await routeRequest(req, url);
+			// Sliding 30-day session: every authenticated request renews the cookie, so the
+			// browser stays logged in as long as the dashboard keeps getting checked at least
+			// once a month, per Nate's choice (2026-12-28) — not a fixed, uninterrupted window.
+			if (!publicRoute) {
+				response.headers.set("set-cookie", sessionCookieHeader(sessionSecret));
 			}
-
-			if (url.pathname === "/api/respond-confirm" && req.method === "POST") {
-				const form = await req.formData();
-				const id = form.get("id")?.toString();
-				const token = form.get("token")?.toString();
-				if (!id || !token) return errorPage(400, "Missing required fields.");
-				const incident = getIncidentById(db, id);
-				const action = incident?.recommendedAction;
-				if (!incident || !action) return errorPage(404, "Incident not found.");
-				if (incident.responseStatus !== "pending") {
-					return errorPage(
-						403,
-						"This link has already been used or is no longer current.",
-					);
-				}
-				const secret = getOrCreateLinkSecret(db.dataDir);
-				if (
-					!verifyAlertToken(
-						secret,
-						`${id}:${action.action}:${action.target}`,
-						token,
-					)
-				) {
-					return errorPage(403, "Invalid or expired link.");
-				}
-
-				updateIncident(db, id, { responseStatus: "confirmed" });
-				const result = await executeRecommendedAction(action);
-				if (result.ok) {
-					updateIncident(db, id, {
-						responseStatus: "executed",
-						respondedAt: new Date().toISOString(),
-					});
-					return new Response(
-						respondResultPage(
-							action.action === "kill_process"
-								? `Killed process ${action.target}.`
-								: action.action === "kill_by_exe_path"
-									? `Killed every process running ${action.target}.`
-									: action.action === "quarantine_file"
-										? `Quarantined ${action.target}.`
-										: `Blocked ${action.target} at the firewall.`,
-							true,
-						),
-						{ headers: { "content-type": "text/html" } },
-					);
-				}
-				updateIncident(db, id, {
-					responseStatus: "failed",
-					responseError: result.error,
-					respondedAt: new Date().toISOString(),
-				});
-				return new Response(respondResultPage(result.error, false), {
-					headers: { "content-type": "text/html" },
-				});
-			}
-
-			return new Response("Not found", { status: 404 });
+			return response;
 		},
 	});
 
-	// Explicit security assumption: LAN-reachable, no auth — single-user home network, no
-	// port-forward to the wider internet. Whitelist-from-email links carry their own signed
-	// per-alert token (see link-auth.ts) since those perform a mutation; the dashboard itself
-	// still has none, same trust model as when it was localhost-only, just wider now.
+	// Dashboard auth, added 2026-12-28: a single shared password (see `hids
+	// set-dashboard-password`), a signed session cookie, 30-day sliding expiry. Still plain HTTP
+	// — Nate confirmed the dashboard stays LAN-only with no plan to port-forward or expose it
+	// remotely, so sending the password over unencrypted HTTP on the home network was an
+	// accepted tradeoff, not an oversight. Revisit (add TLS) before ever exposing this beyond
+	// the LAN. The whitelist/respond confirm links keep their own separate, already-signed
+	// one-time-use boundary and deliberately stay reachable without a login session.
 	console.log(
 		`[web] dashboard listening on http://${config.web.host}:${config.web.port}`,
 	);

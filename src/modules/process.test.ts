@@ -17,6 +17,7 @@ function config(overrides: Partial<HidsConfig["process"]> = {}): HidsConfig {
 	return {
 		dataDir,
 		gmailEnvPath: "unused",
+		dashboardPasswordEnvPath: "unused",
 		web: { host: "0.0.0.0", port: 0 },
 		fim: {
 			watchPaths: [],
