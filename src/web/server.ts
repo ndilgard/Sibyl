@@ -22,7 +22,11 @@ import {
 	getWhitelistRules,
 	removeWhitelistRule,
 } from "../state/whitelist-store.ts";
-import { getOrCreateLinkSecret, verifyAlertToken } from "./link-auth.ts";
+import {
+	getOrCreateLinkSecret,
+	signAlertToken,
+	verifyAlertToken,
+} from "./link-auth.ts";
 
 /** Exported for reuse by policy.ts's HTML alert emails — same escaping need, same rule: any
  * value that could contain attacker-influenced or AI-generated content must be escaped before
@@ -311,9 +315,30 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 
 			if (url.pathname === "/api/incidents") {
 				const limit = url.searchParams.get("limit");
-				return Response.json(
-					getIncidents(db, { limit: limit ? Number(limit) : undefined }),
-				);
+				const incidents = getIncidents(db, {
+					limit: limit ? Number(limit) : undefined,
+				});
+				// Computed on the fly, never stored — same token the email link carries, just a
+				// second way to reach the identical verified /api/respond-confirm endpoint (one-
+				// time use, evidence-bound). This is strictly more disclosure than the email-only
+				// design (the token is now readable by anyone who can load this already-
+				// unauthenticated dashboard), which is exactly the tradeoff Nate chose when asking
+				// for a dashboard button on top of the email link, not instead of it.
+				const secret = getOrCreateLinkSecret(db.dataDir);
+				const withTokens = incidents.map((inc) => {
+					if (!inc.recommendedAction || inc.responseStatus !== "pending") {
+						return inc;
+					}
+					const { action, target } = inc.recommendedAction;
+					return {
+						...inc,
+						respondToken: signAlertToken(
+							secret,
+							`${inc.id}:${action}:${target}`,
+						),
+					};
+				});
+				return Response.json(withTokens);
 			}
 
 			if (

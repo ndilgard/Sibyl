@@ -475,6 +475,18 @@ async function removeRule(id) {
 }
 
 // biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
+async function confirmResponse(id, token, buttonEl) {
+  if (!confirm('This will actually run on the host right now. Confirm?')) return;
+  buttonEl.disabled = true;
+  await fetch('/api/respond-confirm', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ id, token }),
+  });
+  refresh();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
 async function bulkMarkIncidents(reviewed) {
   const ids = [...selectedIncidentIds];
   const results = await Promise.all(ids.map(id => fetch(`/api/incidents/${id}/review`, {
@@ -644,7 +656,9 @@ function renderIncidents(incidents) {
           inc.responseStatus === 'executed' ? `executed ${inc.respondedAt ? new Date(inc.respondedAt).toLocaleString() : ''}`
           : inc.responseStatus === 'failed' ? `failed: ${escapeHtml(inc.responseError || 'unknown error')}`
           : inc.responseStatus === 'confirmed' ? 'confirming…'
-          : 'pending — check email'
+          : inc.respondToken
+            ? `pending <button type="button" onclick="event.stopPropagation(); confirmResponse('${inc.id}', '${inc.respondToken}', this)">Confirm &amp; run</button>`
+            : 'pending — check email'
         }</div>`
       : '';
     return `
