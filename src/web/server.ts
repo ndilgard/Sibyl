@@ -121,19 +121,25 @@ function respondResultPage(message: string, ok: boolean): string {
 </body></html>`;
 }
 
-/** Re-validates everything (the stored recommendation still matches what the link was signed
- * for, isValidIp again for block_ip) rather than trusting what's already in the incident record
- * — the same defense-in-depth posture as hids-block-ip.sh re-validating its own argument even
- * though this is the only caller. Returns the error text on failure rather than throwing, so the
- * route can record it verbatim as responseError. */
+type ScriptResult = { ok: true } | { ok: false; error: string };
+
 /** Runs one of the repo-root privileged wrapper scripts (hids-block-ip.sh, hids-kill-pid.sh) via
  * `sudo -n` (non-interactive — fails fast with "password is required" instead of hanging a web
  * request if the sudoers entry isn't there yet, rather than a confusing timeout). Shared by both
- * action types below so the "needs a one-time sudoers entry" message stays consistent. */
-function runPrivilegedScript(
+ * action types below so the "needs a one-time sudoers entry" message stays consistent.
+ *
+ * This is the one real side-effecting call in this file — it can actually kill a process or
+ * change the firewall. Exported so tests can pass a fake in place of it (see server.test.ts):
+ * once a real sudoers entry exists on the machine running the tests, letting this run for real
+ * means `bun test` can actually execute `iptables`/`kill`, which already happened once
+ * (2026-12-28 — a test's "sudoers not configured" assumption stopped holding the moment Nate
+ * added the real entries, and the test suite silently added a live DROP rule as a result). Tests
+ * must inject a fake runner for anything that reaches this function; only
+ * executeRecommendedAction's default argument below is the real one. */
+export function runPrivilegedScript(
 	scriptName: string,
 	arg: string,
-): { ok: true } | { ok: false; error: string } {
+): ScriptResult {
 	const scriptPath = join(import.meta.dir, "..", "..", scriptName);
 	const result = Bun.spawnSync(["sudo", "-n", scriptPath, arg]);
 	if (result.exitCode === 0) return { ok: true };
@@ -146,9 +152,21 @@ function runPrivilegedScript(
 	};
 }
 
+/** Re-validates everything (the target shape, isValidIp again for block_ip) rather than
+ * trusting what's already in the incident record — the same defense-in-depth posture as the
+ * wrapper scripts re-validating their own argument even though this is their only caller.
+ * Returns the error text on failure rather than throwing, so the route can record it verbatim as
+ * responseError.
+ *
+ * `runScript` defaults to the real `runPrivilegedScript` — tests MUST override it (see the
+ * warning on that function) so `bun test` never actually shells out to sudo. */
 export async function executeRecommendedAction(
 	action: NonNullable<IncidentRecord["recommendedAction"]>,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+	runScript: (
+		scriptName: string,
+		arg: string,
+	) => ScriptResult = runPrivilegedScript,
+): Promise<ScriptResult> {
 	if (action.action === "kill_process") {
 		if (!/^\d+$/.test(action.target)) {
 			return { ok: false, error: `not a valid pid: ${action.target}` };
@@ -167,7 +185,7 @@ export async function executeRecommendedAction(
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException).code;
 			if (code === "EPERM") {
-				return runPrivilegedScript("hids-kill-pid.sh", String(pid));
+				return runScript("hids-kill-pid.sh", String(pid));
 			}
 			if (code === "ESRCH") {
 				return {
@@ -186,7 +204,7 @@ export async function executeRecommendedAction(
 	if (!isValidIp(action.target)) {
 		return { ok: false, error: `not a valid ip: ${action.target}` };
 	}
-	return runPrivilegedScript("hids-block-ip.sh", action.target);
+	return runScript("hids-block-ip.sh", action.target);
 }
 
 function errorPage(status: number, message: string): Response {

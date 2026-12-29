@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { executeRecommendedAction } from "./server.ts";
 
 /**
@@ -7,81 +7,107 @@ import { executeRecommendedAction } from "./server.ts";
  * dashboard server... [is] still untested"), and building one just for this route would be new
  * test infrastructure, not a test of this feature. The execution logic — the actually
  * security-relevant part (what happens once a confirm link is clicked) — is fully covered here.
+ *
+ * Every call below passes a fake in place of the real `runPrivilegedScript` — never the default.
+ * That default actually runs `sudo -n <script>`, and once Nate's real sudoers entries exist on
+ * the machine running these tests, letting it run for real means `bun test` can actually kill a
+ * process or change the firewall. This already happened once (2026-12-28): a test assuming
+ * "sudoers not configured" stopped holding the moment the entries were added, and the suite
+ * silently added a live iptables DROP rule for 203.0.113.5 as a side effect of a routine test
+ * run. Never again — these tests must stay deterministic and side-effect-free regardless of
+ * what's configured on whatever machine happens to run them.
  */
 describe("executeRecommendedAction", () => {
-	test("kills a real process it owns", async () => {
-		const child = Bun.spawn(["sleep", "30"]);
-		const result = await executeRecommendedAction({
-			action: "kill_process",
-			target: String(child.pid),
-			rationale: "test",
+	test("kills a real process it owns, no privileged script involved", async () => {
+		const runScript = mock(() => {
+			throw new Error("should not be called — the direct kill should succeed");
 		});
+		const child = Bun.spawn(["sleep", "30"]);
+		const result = await executeRecommendedAction(
+			{ action: "kill_process", target: String(child.pid), rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(true);
 		await child.exited;
 		expect(child.killed).toBe(true);
+		expect(runScript).not.toHaveBeenCalled();
 	});
 
 	test("fails cleanly when the pid is no longer running", async () => {
+		const runScript = mock(() => {
+			throw new Error("should not be called");
+		});
 		const child = Bun.spawn(["true"]);
 		await child.exited;
-		const result = await executeRecommendedAction({
-			action: "kill_process",
-			target: String(child.pid),
-			rationale: "test",
-		});
+		const result = await executeRecommendedAction(
+			{ action: "kill_process", target: String(child.pid), rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(false);
 		if (!result.ok) expect(result.error).toContain("no longer running");
+		expect(runScript).not.toHaveBeenCalled();
 	});
 
 	test("rejects a non-numeric target rather than trusting stored data blindly", async () => {
-		const result = await executeRecommendedAction({
-			action: "kill_process",
-			target: "1234; rm -rf /",
-			rationale: "test",
+		const runScript = mock(() => {
+			throw new Error("should not be called");
 		});
+		const result = await executeRecommendedAction(
+			{ action: "kill_process", target: "1234; rm -rf /", rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(false);
 		if (!result.ok) expect(result.error).toContain("not a valid pid");
+		expect(runScript).not.toHaveBeenCalled();
 	});
 
-	test("falls back to the privileged script on EPERM, which surfaces the sudoers gap plainly (pid 1)", async () => {
-		// pid 1 (init) is owned by root — this process (running as a regular user in CI/dev)
-		// gets EPERM from the kernel on the direct process.kill() attempt, falling back to
-		// hids-kill-pid.sh via sudo -n. Without that sudoers entry configured (the expected
-		// state until Nate adds it), sudo itself refuses non-interactively — exercising exactly
-		// the real current-world path, not a mock of it.
-		const result = await executeRecommendedAction({
-			action: "kill_process",
-			target: "1",
-			rationale: "test",
-		});
+	test("falls back to the privileged script on EPERM, with its exact argument (pid 1)", async () => {
+		// pid 1 (init) is owned by root — this process (running as a regular user) reliably
+		// gets EPERM from the kernel on the direct process.kill() attempt. Confirms the fallback
+		// fires and is called with the right script/arg, via a fake rather than a real sudo call.
+		const runScript = mock(
+			(scriptName: string, arg: string): { ok: false; error: string } => ({
+				ok: false,
+				error: `fake: ${scriptName} ${arg}`,
+			}),
+		);
+		const result = await executeRecommendedAction(
+			{ action: "kill_process", target: "1", rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.error).toMatch(
-				/sudoers entry|password|refusing to kill pid 1/i,
-			);
-		}
+		if (!result.ok) expect(result.error).toBe("fake: hids-kill-pid.sh 1");
+		expect(runScript).toHaveBeenCalledTimes(1);
 	});
 
 	test("rejects a non-ip target for block_ip, defense in depth", async () => {
-		const result = await executeRecommendedAction({
-			action: "block_ip",
-			target: "not-an-ip; rm -rf /",
-			rationale: "test",
+		const runScript = mock(() => {
+			throw new Error("should not be called");
 		});
+		const result = await executeRecommendedAction(
+			{ action: "block_ip", target: "not-an-ip; rm -rf /", rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(false);
 		if (!result.ok) expect(result.error).toContain("not a valid ip");
+		expect(runScript).not.toHaveBeenCalled();
 	});
 
-	test("surfaces the sudoers-not-configured case plainly for block_ip", async () => {
-		const result = await executeRecommendedAction({
-			action: "block_ip",
-			target: "203.0.113.5",
-			rationale: "test",
-		});
+	test("routes a valid block_ip target to the privileged script with its exact argument", async () => {
+		const runScript = mock(
+			(scriptName: string, arg: string): { ok: false; error: string } => ({
+				ok: false,
+				error: `fake: ${scriptName} ${arg}`,
+			}),
+		);
+		const result = await executeRecommendedAction(
+			{ action: "block_ip", target: "203.0.113.5", rationale: "test" },
+			runScript,
+		);
 		expect(result.ok).toBe(false);
-		if (!result.ok) {
-			expect(result.error).toMatch(/sudoers entry|password/i);
-		}
+		if (!result.ok)
+			expect(result.error).toBe("fake: hids-block-ip.sh 203.0.113.5");
+		expect(runScript).toHaveBeenCalledTimes(1);
 	});
 });
 
