@@ -72,7 +72,7 @@ the incident. Refined since with same-module flood grouping (`cea1608`) and read
 formatting (`81370f2`). The reviewed-checkbox + bulk-select dashboard work on
 `incident-reviewed-checkbox` (2026-12-28) is the UI layer on top of this.
 
-## 7. Human-confirmed response recommendations
+## 7. Human-confirmed response recommendations — SCOPED
 
 HIDS is deliberately detection-only — autonomous containment (killing a process, isolating the
 host) was already considered and rejected as high-risk, and would undercut the design's own
@@ -81,6 +81,13 @@ A safer middle ground: the triage agent drafts a specific recommended response (
 "block 1.2.3.4 at the firewall") alongside its analysis, and a human confirms it via the same
 signed-link click-to-confirm pattern already used for whitelist-confirm. Gets the "automated
 response" capability recruiters look for without ever letting the LLM take action on its own.
+
+**Scoped 2026-12-28.** Clicking confirm actually executes the action (kill/block), not just a
+review checkbox — Nate's explicit call, mirrors whitelist-confirm actually creating the rule on
+click. Full design (structured-recommendation extraction, the evidence-match security boundary,
+schema/email/route changes, the privilege gap — HIDS runs unprivileged, block_ip needs a one-time
+sudoers entry only Nate can add) in `~/.claude/plans/hids-human-confirmed-response.md` — read
+that back before continuing, don't re-derive. Not started yet.
 
 ## 8. Scheduled hunt mode — SCOPED
 
