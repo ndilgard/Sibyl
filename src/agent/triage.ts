@@ -459,10 +459,17 @@ A few sentences tying the timeline and evidence together into one coherent story
 
 After the three sections, on its own final line, add exactly one of:
 RESPONSE: {"action":"kill_process","target":"<pid>","rationale":"<why this specific pid, one sentence>"}
+RESPONSE: {"action":"kill_by_exe_path","target":"<exePath>","rationale":"<why this specific binary, one sentence>"}
 RESPONSE: {"action":"block_ip","target":"<ip>","rationale":"<why this specific ip, one sentence>"}
+RESPONSE: {"action":"quarantine_file","target":"<path>","rationale":"<why this specific file, one sentence>"}
 RESPONSE: {"action":"none"}
 
-Only recommend kill_process or block_ip when a SPECIFIC pid or ip actually appears in the alert detail above — never invent or guess one, and never recommend an action for a benign incident. "none" is the right answer for most incidents, including every incident whose narrative above concluded there's a benign explanation. target must be exactly the pid or ip string as it appears in the alert detail, nothing else. block_ip applies just as much to an auth incident (a repeated/brute-force pattern of failed SSH logins from the same source) as to a network one — use the source ip from the alert detail the same way.
+Only recommend an action when a SPECIFIC pid, ip, or path actually appears in the alert detail above — never invent or guess one, and never recommend an action for a benign incident. "none" is the right answer for most incidents, including every incident whose narrative above concluded there's a benign explanation. target must be exactly the pid/ip/path string as it appears in the alert detail, nothing else.
+
+Guidance on which action fits which evidence:
+- block_ip applies just as much to an auth incident (a repeated/brute-force pattern of failed SSH logins from the same source) as to a network one — use the source ip from the alert detail the same way.
+- Prefer kill_by_exe_path over kill_process for a process-module finding when the concern is the BINARY itself (a deleted/suspicious-path executable that could respawn under a new pid after being killed once) — kill_process is for when the one specific running instance is the whole concern (e.g. a single runaway process), not when the binary itself is the problem.
+- quarantine_file is only for a fim finding that actually concluded real tampering (a trusted binary's hash changed, a watched file modified unexpectedly) — never for a "new file appeared" finding (often benign) or a deletion (there's nothing left to quarantine).
 
 Respond with ONLY the report text in that exact three-section shape followed by the RESPONSE line — no JSON anywhere else, no markdown code fences, no preamble or sign-off before/after.`;
 
@@ -515,23 +522,26 @@ export function validateIncidentReport(raw: string): string | null {
 }
 
 export interface RecommendedAction {
-	action: "kill_process" | "block_ip";
+	action: "kill_process" | "block_ip" | "quarantine_file" | "kill_by_exe_path";
 	target: string;
 	rationale: string;
 }
 
-/** Every pid and ip string actually present in an incident's own alert detail — the real
- * evidence a recommended action's target is checked against below. Deliberately narrow: only
- * structured fields a module itself populated (process.ts's `pid`, network.ts's `peerAddress` /
- * `localAddress` / the pid embedded in its `process` field) — never free-text scraped out of a
- * summary or an auth log line, which would reopen the exact prompt-injection surface this
+/** Every pid, ip, and file/exe path string actually present in an incident's own alert detail —
+ * the real evidence a recommended action's target is checked against below. Deliberately
+ * narrow: only structured fields a module itself populated (process.ts's `pid`/`exePath`,
+ * network.ts's `peerAddress`/`localAddress`/the pid embedded in its `process` field, fim.ts's
+ * `path`, auth.ts's own deterministically-extracted `sourceIp`) — never free-text scraped out of
+ * a summary or a raw log line, which would reopen the exact prompt-injection surface this
  * boundary exists to close. */
 export function collectIncidentTargets(alerts: Alert[]): {
 	pids: Set<string>;
 	ips: Set<string>;
+	paths: Set<string>;
 } {
 	const pids = new Set<string>();
 	const ips = new Set<string>();
+	const paths = new Set<string>();
 
 	for (const alert of alerts) {
 		const detail = alert.detail as Record<string, unknown> | null;
@@ -556,18 +566,27 @@ export function collectIncidentTargets(alerts: Alert[]): {
 		if (typeof detail.sourceIp === "string" && isValidIp(detail.sourceIp)) {
 			ips.add(detail.sourceIp);
 		}
+		// fim.ts's own tamper/delete/new-file findings always carry the absolute path directly.
+		if (typeof detail.path === "string" && detail.path.startsWith("/")) {
+			paths.add(detail.path);
+		}
+		// process.ts's exePath can be null (a deleted binary whose link couldn't be read at
+		// all) — only a real, absolute path is a safe kill_by_exe_path target.
+		if (typeof detail.exePath === "string" && detail.exePath.startsWith("/")) {
+			paths.add(detail.exePath);
+		}
 	}
 
-	return { pids, ips };
+	return { pids, ips, paths };
 }
 
 /** Parses the trailing `RESPONSE: {...}` line the model is instructed to append after the three
- * report sections, and enforces the real security boundary: a kill_process/block_ip
- * recommendation is only trusted if its target actually appears in this incident's own alert
- * evidence (see collectIncidentTargets). This is the same posture as isValidIp/
- * check_package_ownership elsewhere in this file — the model's own claim is never sufficient by
- * itself. Any parse failure, malformed shape, or evidence mismatch returns `{action: "none"}` —
- * fail-safe to no recommendation, never a guess. */
+ * report sections, and enforces the real security boundary: a recommendation is only trusted if
+ * its target actually appears in this incident's own alert evidence (see
+ * collectIncidentTargets). This is the same posture as isValidIp/check_package_ownership
+ * elsewhere in this file — the model's own claim is never sufficient by itself. Any parse
+ * failure, malformed shape, or evidence mismatch returns `{action: "none"}` — fail-safe to no
+ * recommendation, never a guess. */
 export function extractRecommendedAction(
 	raw: string,
 	alerts: Alert[],
@@ -586,13 +605,22 @@ export function extractRecommendedAction(
 	const { action, target, rationale } = parsed as Record<string, unknown>;
 
 	if (action === "none") return null;
-	if (action !== "kill_process" && action !== "block_ip") return null;
+	if (
+		action !== "kill_process" &&
+		action !== "block_ip" &&
+		action !== "quarantine_file" &&
+		action !== "kill_by_exe_path"
+	) {
+		return null;
+	}
 	if (typeof target !== "string" || target.length === 0) return null;
 	if (typeof rationale !== "string" || rationale.length === 0) return null;
 
-	const { pids, ips } = collectIncidentTargets(alerts);
+	const { pids, ips, paths } = collectIncidentTargets(alerts);
 	if (action === "kill_process" && !pids.has(target)) return null;
 	if (action === "block_ip" && !ips.has(target)) return null;
+	if (action === "quarantine_file" && !paths.has(target)) return null;
+	if (action === "kill_by_exe_path" && !paths.has(target)) return null;
 
 	return { action, target, rationale };
 }

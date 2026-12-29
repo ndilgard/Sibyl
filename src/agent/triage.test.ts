@@ -926,6 +926,34 @@ describe("collectIncidentTargets", () => {
 		expect(ips.has("203.0.113.5")).toBe(true);
 	});
 
+	test("collects a path field (fim module's tamper finding)", () => {
+		const { paths } = collectIncidentTargets([
+			alertWithDetail({ path: "/usr/bin/suspicious" }),
+		]);
+		expect(paths.has("/usr/bin/suspicious")).toBe(true);
+	});
+
+	test("collects an exePath field (process module's deleted-binary finding)", () => {
+		const { paths } = collectIncidentTargets([
+			alertWithDetail({ exePath: "/tmp/malware" }),
+		]);
+		expect(paths.has("/tmp/malware")).toBe(true);
+	});
+
+	test("ignores a non-absolute path/exePath rather than trusting it blindly", () => {
+		const { paths } = collectIncidentTargets([
+			alertWithDetail({ path: "relative/path", exePath: "also-relative" }),
+		]);
+		expect(paths.size).toBe(0);
+	});
+
+	test("ignores a null exePath (a deleted binary whose link couldn't be read)", () => {
+		const { paths } = collectIncidentTargets([
+			alertWithDetail({ exePath: null }),
+		]);
+		expect(paths.size).toBe(0);
+	});
+
 	test("ignores an invalid sourceIp rather than trusting it blindly", () => {
 		const { ips } = collectIncidentTargets([
 			alertWithDetail({ sourceIp: "not-an-ip; rm -rf /" }),
@@ -973,6 +1001,24 @@ describe("extractRecommendedAction", () => {
 				detail: { peerAddress: "203.0.113.5:443" },
 				emailed: false,
 			},
+			{
+				id: "a3",
+				ts: "2026-12-28T12:00:02.000Z",
+				module: "fim",
+				severity: "critical",
+				summary: "x",
+				detail: { path: "/usr/bin/tampered" },
+				emailed: false,
+			},
+			{
+				id: "a4",
+				ts: "2026-12-28T12:00:03.000Z",
+				module: "process",
+				severity: "critical",
+				summary: "x",
+				detail: { exePath: "/tmp/malware" },
+				emailed: false,
+			},
 		];
 	}
 
@@ -992,6 +1038,29 @@ describe("extractRecommendedAction", () => {
 			target: "203.0.113.5",
 			rationale: "c2 destination",
 		});
+	});
+
+	test("accepts a quarantine_file recommendation whose target is in the evidence", () => {
+		const report = `TIMELINE\n...\nRESPONSE: {"action":"quarantine_file","target":"/usr/bin/tampered","rationale":"hash changed"}`;
+		expect(extractRecommendedAction(report, alerts())).toEqual({
+			action: "quarantine_file",
+			target: "/usr/bin/tampered",
+			rationale: "hash changed",
+		});
+	});
+
+	test("accepts a kill_by_exe_path recommendation whose target is in the evidence", () => {
+		const report = `TIMELINE\n...\nRESPONSE: {"action":"kill_by_exe_path","target":"/tmp/malware","rationale":"respawning malware"}`;
+		expect(extractRecommendedAction(report, alerts())).toEqual({
+			action: "kill_by_exe_path",
+			target: "/tmp/malware",
+			rationale: "respawning malware",
+		});
+	});
+
+	test("downgrades quarantine_file to null when the path isn't in the evidence", () => {
+		const report = `TIMELINE\n...\nRESPONSE: {"action":"quarantine_file","target":"/etc/shadow","rationale":"made up"}`;
+		expect(extractRecommendedAction(report, alerts())).toBeNull();
 	});
 
 	test("returns null for an explicit none", () => {

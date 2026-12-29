@@ -238,7 +238,7 @@ export class AlertRecorder {
  * (triage.ts's extractRecommendedAction) — duplicated here rather than imported to avoid a
  * circular import between triage.ts and this module. */
 export interface VerifiedRecommendedAction {
-	action: "kill_process" | "block_ip";
+	action: "kill_process" | "block_ip" | "quarantine_file" | "kill_by_exe_path";
 	target: string;
 	rationale: string;
 }

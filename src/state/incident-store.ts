@@ -26,12 +26,16 @@ export interface IncidentRecord extends Incident {
 	/** Human-confirmed "I looked at this" flag, independent of status/emailed — a generated
 	 * report can be read and still worth a manual check-off once acted on (or dismissed). */
 	reviewed: boolean;
-	/** Set alongside `report` when the triage agent's RESPONSE line names a kill_process/block_ip
-	 * target that actually matched this incident's own evidence (see triage.ts's
-	 * extractRecommendedAction) — never from the model's say-so alone. Absent entirely for the
-	 * common case of no actionable recommendation. */
+	/** Set alongside `report` when the triage agent's RESPONSE line names a target that actually
+	 * matched this incident's own evidence (see triage.ts's extractRecommendedAction) — never
+	 * from the model's say-so alone. Absent entirely for the common case of no actionable
+	 * recommendation. */
 	recommendedAction?: {
-		action: "kill_process" | "block_ip";
+		action:
+			| "kill_process"
+			| "block_ip"
+			| "quarantine_file"
+			| "kill_by_exe_path";
 		target: string;
 		rationale: string;
 	};

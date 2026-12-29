@@ -91,7 +91,11 @@ function respondConfirmPage(
 	const label =
 		action.action === "kill_process"
 			? `Kill process ${action.target}`
-			: `Block ${action.target} at the firewall`;
+			: action.action === "kill_by_exe_path"
+				? `Kill every process running ${action.target}`
+				: action.action === "quarantine_file"
+					? `Quarantine ${action.target}`
+					: `Block ${action.target} at the firewall`;
 	return `<!doctype html>
 <html><head><meta charset="utf-8"><title>Confirm response — HIDS</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#222}
@@ -198,6 +202,20 @@ export async function executeRecommendedAction(
 				error: err instanceof Error ? err.message : String(err),
 			};
 		}
+	}
+
+	if (action.action === "kill_by_exe_path") {
+		if (!action.target.startsWith("/")) {
+			return { ok: false, error: `not an absolute path: ${action.target}` };
+		}
+		return runScript("hids-kill-by-path.sh", action.target);
+	}
+
+	if (action.action === "quarantine_file") {
+		if (!action.target.startsWith("/")) {
+			return { ok: false, error: `not an absolute path: ${action.target}` };
+		}
+		return runScript("hids-quarantine-file.sh", action.target);
 	}
 
 	// block_ip
@@ -538,7 +556,11 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 						respondResultPage(
 							action.action === "kill_process"
 								? `Killed process ${action.target}.`
-								: `Blocked ${action.target} at the firewall.`,
+								: action.action === "kill_by_exe_path"
+									? `Killed every process running ${action.target}.`
+									: action.action === "quarantine_file"
+										? `Quarantined ${action.target}.`
+										: `Blocked ${action.target} at the firewall.`,
 							true,
 						),
 						{ headers: { "content-type": "text/html" } },

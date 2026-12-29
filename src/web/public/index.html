@@ -651,8 +651,14 @@ function renderIncidents(incidents) {
     const reportBody = inc.report
       ? escapeHtml(inc.report).replace(/\n/g, '<br>')
       : '<span class="empty">No report text yet.</span>';
+    const actionLabel = (action) => {
+      if (action.action === 'kill_process') return `kill PID ${action.target}`;
+      if (action.action === 'kill_by_exe_path') return `kill all processes running ${action.target}`;
+      if (action.action === 'quarantine_file') return `quarantine ${action.target}`;
+      return `block ${action.target}`;
+    };
     const responseLine = inc.recommendedAction
-      ? `<div class="inc-response">Recommended: ${escapeHtml(inc.recommendedAction.action === 'kill_process' ? `kill PID ${inc.recommendedAction.target}` : `block ${inc.recommendedAction.target}`)} — ${
+      ? `<div class="inc-response">Recommended: ${escapeHtml(actionLabel(inc.recommendedAction))} — ${
           inc.responseStatus === 'executed' ? `executed ${inc.respondedAt ? new Date(inc.respondedAt).toLocaleString() : ''}`
           : inc.responseStatus === 'failed' ? `failed: ${escapeHtml(inc.responseError || 'unknown error')}`
           : inc.responseStatus === 'confirmed' ? 'confirming…'
