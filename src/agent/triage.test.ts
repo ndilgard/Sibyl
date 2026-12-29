@@ -919,6 +919,20 @@ describe("collectIncidentTargets", () => {
 		expect(ips.has("10.0.0.5")).toBe(true);
 	});
 
+	test("collects a sourceIp field (auth module's extracted ssh source)", () => {
+		const { ips } = collectIncidentTargets([
+			alertWithDetail({ sourceIp: "203.0.113.5" }),
+		]);
+		expect(ips.has("203.0.113.5")).toBe(true);
+	});
+
+	test("ignores an invalid sourceIp rather than trusting it blindly", () => {
+		const { ips } = collectIncidentTargets([
+			alertWithDetail({ sourceIp: "not-an-ip; rm -rf /" }),
+		]);
+		expect(ips.size).toBe(0);
+	});
+
 	test("ignores a non-pid pid field and a non-ip address", () => {
 		const { pids, ips } = collectIncidentTargets([
 			alertWithDetail({ pid: "not-a-pid", peerAddress: "not-an-ip:443" }),

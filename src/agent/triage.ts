@@ -462,7 +462,7 @@ RESPONSE: {"action":"kill_process","target":"<pid>","rationale":"<why this speci
 RESPONSE: {"action":"block_ip","target":"<ip>","rationale":"<why this specific ip, one sentence>"}
 RESPONSE: {"action":"none"}
 
-Only recommend kill_process or block_ip when a SPECIFIC pid or ip actually appears in the alert detail above — never invent or guess one, and never recommend an action for a benign incident. "none" is the right answer for most incidents, including every incident whose narrative above concluded there's a benign explanation. target must be exactly the pid or ip string as it appears in the alert detail, nothing else.
+Only recommend kill_process or block_ip when a SPECIFIC pid or ip actually appears in the alert detail above — never invent or guess one, and never recommend an action for a benign incident. "none" is the right answer for most incidents, including every incident whose narrative above concluded there's a benign explanation. target must be exactly the pid or ip string as it appears in the alert detail, nothing else. block_ip applies just as much to an auth incident (a repeated/brute-force pattern of failed SSH logins from the same source) as to a network one — use the source ip from the alert detail the same way.
 
 Respond with ONLY the report text in that exact three-section shape followed by the RESPONSE line — no JSON anywhere else, no markdown code fences, no preamble or sign-off before/after.`;
 
@@ -549,6 +549,12 @@ export function collectIncidentTargets(alerts: Alert[]): {
 			if (typeof value !== "string") continue;
 			const host = extractDestinationHost(value);
 			if (isValidIp(host)) ips.add(host);
+		}
+		// auth.ts's own extractSourceIp() already validated this at ingestion — re-validated
+		// here anyway (defense in depth, same posture as every other field in this function)
+		// rather than trusting that a stored value was never written by different code later.
+		if (typeof detail.sourceIp === "string" && isValidIp(detail.sourceIp)) {
+			ips.add(detail.sourceIp);
 		}
 	}
 
