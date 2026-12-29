@@ -152,7 +152,7 @@ dashboard checkbox, test plan, migration of the dead Claude Code rule) in
 `~/.claude/plans/hids-whitelist-prefix-matching.md` — read that back before starting, don't
 re-derive.
 
-## 10. Additional response-action types — DONE (pending two manual sudoers steps)
+## 10. Additional response-action types — DONE
 
 Extended #7: auth and fim findings previously had no response action at all (only process/
 network findings produced a pid or IP to act on), and `kill_process` only ever killed one pid
@@ -179,12 +179,10 @@ dashboard's response-line rendering, and `executeRecommendedAction()`'s routing 
 extended to cover both new action types, same evidence-matching security boundary as #7.
 Full design doc: `~/.claude/plans/hids-additional-response-actions.md`.
 
-**Still needed — two manual sudoers lines (same one-time step as #7's two scripts):**
-```
-nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-quarantine-file.sh
-nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-kill-by-path.sh
-```
-Add via `sudo EDITOR=nano visudo`, same as before. Verify with `sudo -n -l | grep -i hids`.
+Both sudoers lines added by Nate 2026-12-28 and confirmed end-to-end: `sudo -n -l | grep -i
+hids` lists all four scripts (block-ip, kill-pid, quarantine-file, kill-by-path), and a harmless
+`sudo -n` smoke test against each new script reached its own validation error rather than a
+password prompt. All four response actions are fully live.
 
 ## Other ideas raised in passing (not yet scoped)
 
