@@ -72,7 +72,7 @@ the incident. Refined since with same-module flood grouping (`cea1608`) and read
 formatting (`81370f2`). The reviewed-checkbox + bulk-select dashboard work on
 `incident-reviewed-checkbox` (2026-12-28) is the UI layer on top of this.
 
-## 7. Human-confirmed response recommendations — DONE (pending one manual step)
+## 7. Human-confirmed response recommendations — DONE
 
 HIDS is deliberately detection-only — autonomous containment (killing a process, isolating the
 host) was already considered and rejected as high-risk, and would undercut the design's own
@@ -110,15 +110,8 @@ scoped to that exact path:
 - `block_ip` always needs root — `hids-block-ip.sh` (repo root) re-validates the IP itself, then
   runs `iptables`.
 
-**Both need a one-time sudoers entry only Nate can add** (`visudo`):
-```
-nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-block-ip.sh
-nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-kill-pid.sh
-```
-Until those are added, a `block_ip` confirmation or an EPERM'd `kill_process` confirmation fails
-with a clear "needs a one-time sudoers entry" message rather than a silent/confusing one — this
-is expected, not a bug, until the sudoers lines exist. `kill_process` against a process `nate`
-already owns works today with no setup.
+Both sudoers entries added by Nate 2026-12-28 and confirmed working (`sudo -n -l | grep -i
+hids`, plus a harmless `sudo -n` smoke test against each script). Fully live.
 
 ## 8. Scheduled hunt mode — SCOPED
 
@@ -183,6 +176,39 @@ Both sudoers lines added by Nate 2026-12-28 and confirmed end-to-end: `sudo -n -
 hids` lists all four scripts (block-ip, kill-pid, quarantine-file, kill-by-path), and a harmless
 `sudo -n` smoke test against each new script reached its own validation error rather than a
 password prompt. All four response actions are fully live.
+
+## 11. Dashboard authentication — DONE
+
+The dashboard served LAN-reachable with zero auth from the start — anyone on the home network
+could view alerts/incidents, and after #7/#10, click the kill/block/quarantine confirm buttons
+too. Nate explicitly deferred this discussion until after the dashboard confirm button existed
+(2026-12-28 — "Let's talk about dashboard login after that"), then picked it back up the same day.
+
+**Built 2026-12-28.** A single shared password (this is a single-user home dashboard, not a
+multi-account system) — `hids set-dashboard-password` prompts interactively (hidden input, no
+new dependency) and writes a scrypt hash+salt to a KEY=VALUE credentials file, chmod 600, same
+shape as the existing Gmail/Anthropic credential files. server.ts refuses to start the dashboard
+at all if that file is missing/malformed, rather than silently falling back to no auth — unlike
+email (optional, degrades gracefully), auth is the whole point here.
+
+GET/POST `/login` checks the password and sets an HttpOnly, SameSite=Strict session cookie — a
+stateless HMAC-signed token (expiry + signature, no server-side session store). 30-day sliding
+expiry, renewed on every authenticated request, per Nate's choice. POST `/logout` clears it.
+Every other route now requires the cookie, **except** the whitelist/respond confirm links
+(`/api/whitelist-confirm`, `/api/respond-confirm`), which keep their own separate, already-
+signed, evidence-bound one-time-use boundary (link-auth.ts) and deliberately stay reachable
+without a dashboard login — so a confirm link still works from a phone that was never logged
+into the dashboard in a browser.
+
+New `src/web/session-auth.ts` holds the password hashing (scrypt, `node:crypto`) and session
+token signing, kept separate from `link-auth.ts`'s one-time action-link signing — different
+purpose, different lifetime.
+
+Still plain HTTP, no TLS — accepted tradeoff since the dashboard stays LAN-only, no plan to
+port-forward (Nate confirmed 2026-12-28). Add TLS first if that ever changes.
+
+**One manual step still needed:** run `hids set-dashboard-password` once (prompts for the
+password interactively, never typed in chat) and restart `hids-dashboard.service`.
 
 ## Other ideas raised in passing (not yet scoped)
 
