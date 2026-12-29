@@ -158,6 +158,7 @@
   .inc-status.unreviewed { color: var(--crit); }
   .inc-emailed { font-size: 0.75rem; color: var(--muted); }
   .inc-reviewed { display: flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--muted); }
+  .inc-response { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--border); font-size: 0.85rem; color: var(--muted); }
   .incident .report {
     padding: 0 0.9rem 0.9rem;
     white-space: pre-wrap;
@@ -638,6 +639,14 @@ function renderIncidents(incidents) {
     const reportBody = inc.report
       ? escapeHtml(inc.report).replace(/\n/g, '<br>')
       : '<span class="empty">No report text yet.</span>';
+    const responseLine = inc.recommendedAction
+      ? `<div class="inc-response">Recommended: ${escapeHtml(inc.recommendedAction.action === 'kill_process' ? `kill PID ${inc.recommendedAction.target}` : `block ${inc.recommendedAction.target}`)} — ${
+          inc.responseStatus === 'executed' ? `executed ${inc.respondedAt ? new Date(inc.respondedAt).toLocaleString() : ''}`
+          : inc.responseStatus === 'failed' ? `failed: ${escapeHtml(inc.responseError || 'unknown error')}`
+          : inc.responseStatus === 'confirmed' ? 'confirming…'
+          : 'pending — check email'
+        }</div>`
+      : '';
     return `
       <details class="incident">
         <summary>
@@ -649,7 +658,7 @@ function renderIncidents(incidents) {
           <span class="inc-status ${inc.status}">${statusLabel}</span>
           <span class="inc-reviewed">${inc.reviewed ? 'Reviewed' : 'Not reviewed'}</span>
         </summary>
-        <div class="report">${reportBody}</div>
+        <div class="report">${reportBody}${responseLine}</div>
       </details>
     `;
   }).join('');
