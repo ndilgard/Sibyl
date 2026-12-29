@@ -72,7 +72,7 @@ the incident. Refined since with same-module flood grouping (`cea1608`) and read
 formatting (`81370f2`). The reviewed-checkbox + bulk-select dashboard work on
 `incident-reviewed-checkbox` (2026-12-28) is the UI layer on top of this.
 
-## 7. Human-confirmed response recommendations — SCOPED
+## 7. Human-confirmed response recommendations — DONE (pending one manual step)
 
 HIDS is deliberately detection-only — autonomous containment (killing a process, isolating the
 host) was already considered and rejected as high-risk, and would undercut the design's own
@@ -82,12 +82,26 @@ A safer middle ground: the triage agent drafts a specific recommended response (
 signed-link click-to-confirm pattern already used for whitelist-confirm. Gets the "automated
 response" capability recruiters look for without ever letting the LLM take action on its own.
 
-**Scoped 2026-12-28.** Clicking confirm actually executes the action (kill/block), not just a
-review checkbox — Nate's explicit call, mirrors whitelist-confirm actually creating the rule on
-click. Full design (structured-recommendation extraction, the evidence-match security boundary,
-schema/email/route changes, the privilege gap — HIDS runs unprivileged, block_ip needs a one-time
-sudoers entry only Nate can add) in `~/.claude/plans/hids-human-confirmed-response.md` — read
-that back before continuing, don't re-derive. Not started yet.
+**Built 2026-12-28** (`incident-reviewed-checkbox` branch). The report-generation prompt now
+asks for a trailing `RESPONSE: {...}` line; `extractRecommendedAction()` in triage.ts parses it
+and enforces the real security boundary — a kill_process/block_ip target is only trusted if it
+actually appears in the incident's own alert evidence (`collectIncidentTargets()`), never from
+the model's say-so alone. Stored on `IncidentRecord` (`recommendedAction`/`responseStatus`/
+`responseError`/`respondedAt`), surfaced in the report email via a signed one-time confirm link
+(`buildRespondConfirmUrl()`, signed over `id:action:target` so a since-changed recommendation
+can't be fired by a stale link), executed on confirm by `/api/respond-confirm` in server.ts
+(mirrors whitelist-confirm's GET/POST shape exactly) via `executeRecommendedAction()`. Dashboard
+shows the recommendation + outcome read-only on the incident card; confirmation is email-link-
+only, no dashboard button, per the original design.
+
+Privilege gap confirmed during the build: `hids.service` runs unprivileged (`nate`, no `User=`
+override). `kill_process` works today against processes `nate` owns; against a root-owned
+process it fails `EPERM`, surfaced plainly rather than silently. `block_ip` needs root outright —
+new `hids-block-ip.sh` (repo root) does the actual `iptables` call and re-validates its own
+argument independently of the caller, but **needs a one-time sudoers entry only Nate can add**
+(`visudo`): `nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-block-ip.sh`.
+Until that's added, `block_ip` confirmations fail with a clear "needs sudoers entry" message
+rather than a silent/confusing one — this is expected, not a bug, until the sudoers line exists.
 
 ## 8. Scheduled hunt mode — SCOPED
 
