@@ -5,7 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=nate
 ExecStartPre=/usr/bin/bash -c 'for i in $(seq 1 30); do [ -d /mnt/omv/HIDS ] || [ -d /mnt/omv_backups/HIDS ] && exit 0; sleep 2; done; echo "Timed out waiting for /mnt/omv/HIDS or /mnt/omv_backups/HIDS" >&2; exit 1'
 ExecStart=/usr/bin/bun run /home/nate/Claude_Code/Projects/HIDS/src/dashboard.ts
 WorkingDirectory=/home/nate/Claude_Code/Projects/HIDS
