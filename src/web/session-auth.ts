@@ -110,3 +110,12 @@ export function verifyPassword(
 	if (candidate.length !== expected.length) return false;
 	return timingSafeEqual(candidate, expected);
 }
+
+/** Not a secret the way the password is, but compared the same constant-time way anyway — no
+ * reason to let a wrong-length guess return faster than a right-length one, for free. */
+export function verifyUsername(candidate: string, expected: string): boolean {
+	const candidateBuf = Buffer.from(candidate);
+	const expectedBuf = Buffer.from(expected);
+	if (candidateBuf.length !== expectedBuf.length) return false;
+	return timingSafeEqual(candidateBuf, expectedBuf);
+}

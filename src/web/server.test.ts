@@ -351,7 +351,7 @@ describe("loadDashboardPassword", () => {
 		);
 	});
 
-	test("throws when the file exists but is missing the hash/salt keys", () => {
+	test("throws when the file exists but is missing the username/hash/salt keys", () => {
 		const dir = mkdtempSync(join(tmpdir(), "hids-dashboard-env-"));
 		const path = join(dir, "dashboard.env");
 		writeFileSync(path, "SOME_OTHER_KEY=value\n");
@@ -361,14 +361,25 @@ describe("loadDashboardPassword", () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	test("reads a well-formed hash/salt pair", () => {
+	test("throws when username is present but hash/salt are missing", () => {
+		const dir = mkdtempSync(join(tmpdir(), "hids-dashboard-env-"));
+		const path = join(dir, "dashboard.env");
+		writeFileSync(path, "DASHBOARD_USERNAME=nate\n");
+		expect(() => loadDashboardPassword(path)).toThrow(
+			DashboardPasswordNotConfigured,
+		);
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("reads a well-formed username/hash/salt triple", () => {
 		const dir = mkdtempSync(join(tmpdir(), "hids-dashboard-env-"));
 		const path = join(dir, "dashboard.env");
 		writeFileSync(
 			path,
-			"DASHBOARD_PASSWORD_HASH=abc123\nDASHBOARD_PASSWORD_SALT=def456\n",
+			"DASHBOARD_USERNAME=nate\nDASHBOARD_PASSWORD_HASH=abc123\nDASHBOARD_PASSWORD_SALT=def456\n",
 		);
 		expect(loadDashboardPassword(path)).toEqual({
+			username: "nate",
 			hash: "abc123",
 			salt: "def456",
 		});

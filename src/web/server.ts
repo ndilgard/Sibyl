@@ -34,6 +34,7 @@ import {
 	isAuthenticated,
 	sessionCookieHeader,
 	verifyPassword,
+	verifyUsername,
 } from "./session-auth.ts";
 
 /** Exported for reuse by policy.ts's HTML alert emails — same escaping need, same rule: any
@@ -248,6 +249,7 @@ export class DashboardPasswordNotConfigured extends Error {}
  * unauthenticated the moment a credentials file goes missing is worse than one that refuses to
  * start, since the whole point of this file existing is to gate access. */
 export function loadDashboardPassword(path: string): {
+	username: string;
 	hash: string;
 	salt: string;
 } {
@@ -257,28 +259,30 @@ export function loadDashboardPassword(path: string): {
 		);
 	}
 	const env = loadEnv(path);
+	const username = env.DASHBOARD_USERNAME;
 	const hash = env.DASHBOARD_PASSWORD_HASH;
 	const salt = env.DASHBOARD_PASSWORD_SALT;
-	if (!hash || !salt) {
+	if (!username || !hash || !salt) {
 		throw new DashboardPasswordNotConfigured(
-			`${path} is missing DASHBOARD_PASSWORD_HASH or DASHBOARD_PASSWORD_SALT — re-run \`hids set-dashboard-password\`.`,
+			`${path} is missing DASHBOARD_USERNAME, DASHBOARD_PASSWORD_HASH, or DASHBOARD_PASSWORD_SALT — re-run \`hids set-dashboard-password\`.`,
 		);
 	}
-	return { hash, salt };
+	return { username, hash, salt };
 }
 
 function loginPage(error: boolean): string {
 	return `<!doctype html>
-<html><head><meta charset="utf-8"><title>Log in — HIDS</title>
+<html><head><meta charset="utf-8"><title>Log in — Sibyl</title>
 <style>body{font-family:system-ui,sans-serif;max-width:360px;margin:80px auto;padding:0 16px;color:#222}
 input{width:100%;padding:8px;font-size:1em;box-sizing:border-box;margin-top:4px}
 button{margin-top:16px;padding:8px 16px;font-size:1em;width:100%}
 .error{color:#b00020;font-size:0.9em;margin-top:8px}</style>
 </head><body>
-<h2>HIDS dashboard</h2>
-<form method="POST" action="/login">
-<label>Password<input type="password" name="password" autofocus></label>
-${error ? '<p class="error">Wrong password.</p>' : ""}
+<h2>Sibyl</h2>
+<form method="POST" action="/login" autocomplete="on">
+<label>Username<input type="text" name="username" autocomplete="username" autofocus></label>
+<label>Password<input type="password" name="password" autocomplete="current-password"></label>
+${error ? '<p class="error">Wrong username or password.</p>' : ""}
 <button type="submit">Log in</button>
 </form>
 </body></html>`;
@@ -367,9 +371,11 @@ async function getRemoteHeartbeatStatus(config: HidsConfig): Promise<unknown> {
 }
 
 export function startDashboard(db: HistoryStore, config: HidsConfig) {
-	const { hash: passwordHash, salt: passwordSalt } = loadDashboardPassword(
-		config.dashboardPasswordEnvPath,
-	);
+	const {
+		username: dashboardUsername,
+		hash: passwordHash,
+		salt: passwordSalt,
+	} = loadDashboardPassword(config.dashboardPasswordEnvPath);
 	const sessionSecret = getOrCreateSessionSecret(db.dataDir);
 
 	// A one-time, HMAC-signed action-confirm link (whitelist, kill/block/quarantine) is its own
@@ -651,8 +657,12 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 
 			if (url.pathname === "/login" && req.method === "POST") {
 				const form = await req.formData();
+				const username = form.get("username")?.toString() ?? "";
 				const password = form.get("password")?.toString() ?? "";
-				if (!verifyPassword(password, passwordHash, passwordSalt)) {
+				if (
+					!verifyUsername(username, dashboardUsername) ||
+					!verifyPassword(password, passwordHash, passwordSalt)
+				) {
 					return new Response(null, {
 						status: 303,
 						headers: { location: "/login?error=1" },

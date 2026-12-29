@@ -7,6 +7,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { createMailer } from "./alert/email.ts";
 import { AlertRecorder, safeCreateMailer } from "./alert/policy.ts";
 import { loadConfig } from "./config.ts";
@@ -206,6 +207,15 @@ function promptHiddenPassword(label: string): Promise<string> {
 
 async function cmdSetDashboardPassword() {
 	const config = loadConfig();
+
+	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	const username = (await rl.question("Dashboard username: ")).trim();
+	rl.close();
+	if (!username) {
+		console.error("Username can't be empty. Nothing was changed.");
+		process.exit(1);
+	}
+
 	const password = await promptHiddenPassword("New dashboard password: ");
 	if (password.length < 8) {
 		console.error(
@@ -225,13 +235,13 @@ async function cmdSetDashboardPassword() {
 	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 	writeFileSync(
 		path,
-		`DASHBOARD_PASSWORD_HASH=${hash}\nDASHBOARD_PASSWORD_SALT=${salt}\n`,
+		`DASHBOARD_USERNAME=${username}\nDASHBOARD_PASSWORD_HASH=${hash}\nDASHBOARD_PASSWORD_SALT=${salt}\n`,
 	);
 	chmodSync(path, 0o600);
 
-	console.log(`Dashboard password set (${path}).`);
+	console.log(`Dashboard username/password set (${path}).`);
 	console.log(
-		"Restart the dashboard for it to take effect: systemctl --user restart hids-dashboard.service",
+		"Restart the dashboard for it to take effect: sudo systemctl restart hids-dashboard.service",
 	);
 	process.exit(0);
 }

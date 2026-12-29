@@ -8,6 +8,7 @@ import {
 	SESSION_TTL_MS,
 	verifyPassword,
 	verifySessionToken,
+	verifyUsername,
 } from "./session-auth.ts";
 
 describe("hashPassword / verifyPassword", () => {
@@ -69,6 +70,24 @@ describe("createSessionToken / verifySessionToken", () => {
 	test("rejects garbage input", () => {
 		expect(verifySessionToken("test-secret", "not-a-real-token")).toBe(false);
 		expect(verifySessionToken("test-secret", "")).toBe(false);
+	});
+});
+
+describe("verifyUsername", () => {
+	test("accepts a matching username", () => {
+		expect(verifyUsername("nate", "nate")).toBe(true);
+	});
+
+	test("rejects a non-matching username of the same length", () => {
+		expect(verifyUsername("kate", "nate")).toBe(false);
+	});
+
+	test("rejects a username of a different length", () => {
+		expect(verifyUsername("nathan", "nate")).toBe(false);
+	});
+
+	test("is case-sensitive", () => {
+		expect(verifyUsername("Nate", "nate")).toBe(false);
 	});
 });
 
