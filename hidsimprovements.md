@@ -193,12 +193,16 @@ could view alerts/incidents, and after #7/#10, click the kill/block/quarantine c
 too. Nate explicitly deferred this discussion until after the dashboard confirm button existed
 (2026-12-28 — "Let's talk about dashboard login after that"), then picked it back up the same day.
 
-**Built 2026-12-28.** A single shared password (this is a single-user home dashboard, not a
-multi-account system) — `hids set-dashboard-password` prompts interactively (hidden input, no
-new dependency) and writes a scrypt hash+salt to a KEY=VALUE credentials file, chmod 600, same
-shape as the existing Gmail/Anthropic credential files. server.ts refuses to start the dashboard
-at all if that file is missing/malformed, rather than silently falling back to no auth — unlike
-email (optional, degrades gracefully), auth is the whole point here.
+**Built 2026-12-28.** A single username+password (still a single-user home dashboard, not a
+multi-account system — the username exists so a password manager saves/fills it as a normal
+credential pair, not for separate accounts) — `hids set-dashboard-password` prompts
+interactively (username in plain text, password hidden, no new dependency) and writes the
+username plus a scrypt hash+salt to a KEY=VALUE credentials file, chmod 600, same shape as the
+existing Gmail/Anthropic credential files. server.ts refuses to start the dashboard at all if
+that file is missing/malformed, rather than silently falling back to no auth — unlike email
+(optional, degrades gracefully), auth is the whole point here. Username is checked with a
+constant-time compare (`verifyUsername`) even though it isn't secret, same posture as the
+password check.
 
 GET/POST `/login` checks the password and sets an HttpOnly, SameSite=Strict session cookie — a
 stateless HMAC-signed token (expiry + signature, no server-side session store). 30-day sliding
@@ -216,8 +220,16 @@ purpose, different lifetime.
 Still plain HTTP, no TLS — accepted tradeoff since the dashboard stays LAN-only, no plan to
 port-forward (Nate confirmed 2026-12-28). Add TLS first if that ever changes.
 
-**One manual step still needed:** run `hids set-dashboard-password` once (prompts for the
-password interactively, never typed in chat) and restart `hids-dashboard.service`.
+Login page renamed from "HIDS dashboard" to "Sibyl" per Nate's feedback after first real login,
+matching the dashboard's own "Sibyl Dashboard" heading.
+
+Both `hids.service`/`hids-dashboard.service` were also found, same day, to actually be running
+as root the whole time (missing `User=nate` in the system unit files — see the correction note
+in #7 above) — fixed in the same pass, confirmed via `ps` showing `nate` instead of `root`.
+
+**Done, live, and confirmed working end-to-end 2026-12-28:** Nate ran `hids
+set-dashboard-password` (username + password), restarted `hids-dashboard.service`, and logged in
+successfully through a real browser.
 
 ## Other ideas raised in passing (not yet scoped)
 
