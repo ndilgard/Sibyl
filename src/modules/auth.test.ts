@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classify, parseLines } from "./auth.ts";
+import { classify, extractSourceIp, parseLines } from "./auth.ts";
 
 describe("classify", () => {
 	test("flags a failed SSH password login as critical", () => {
@@ -82,6 +82,52 @@ describe("classify", () => {
 
 	test("returns null for an entry with no fields at all", () => {
 		expect(classify({})).toBeNull();
+	});
+});
+
+describe("extractSourceIp", () => {
+	test("extracts the ip from a failed-password line", () => {
+		expect(
+			extractSourceIp(
+				"Failed password for root from 203.0.113.5 port 51000 ssh2",
+			),
+		).toBe("203.0.113.5");
+	});
+
+	test('extracts the ip from an invalid-user line (no "for root" segment)', () => {
+		expect(
+			extractSourceIp("Invalid user admin from 203.0.113.5 port 51001 ssh2"),
+		).toBe("203.0.113.5");
+	});
+
+	test("extracts the ip from an accepted-login line", () => {
+		expect(
+			extractSourceIp(
+				"Accepted password for nate from 192.168.1.10 port 51002 ssh2",
+			),
+		).toBe("192.168.1.10");
+	});
+
+	test("extracts an ipv6 address", () => {
+		expect(
+			extractSourceIp(
+				"Failed password for root from 2606:4700::1 port 51000 ssh2",
+			),
+		).toBe("2606:4700::1");
+	});
+
+	test("returns null when there's no \"from\" segment at all (sudo's own messages)", () => {
+		expect(
+			extractSourceIp("pam_unix(sudo:auth): authentication failure; logname="),
+		).toBeNull();
+	});
+
+	test('returns null when the token after "from" isn\'t actually a valid ip', () => {
+		expect(
+			extractSourceIp(
+				"Failed password for root from localhost port 51000 ssh2",
+			),
+		).toBeNull();
 	});
 });
 

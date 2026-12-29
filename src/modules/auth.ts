@@ -1,4 +1,5 @@
 import { upsertScanStatus } from "../state/history-db.ts";
+import { isValidIp } from "./network.ts";
 import type { Module, ModuleContext } from "./types.ts";
 
 export interface JournalEntry {
@@ -44,6 +45,21 @@ export function classify(entry: JournalEntry): Classified | null {
 	return null;
 }
 
+/** Parses the source IP out of sshd's own log line format, deterministically, in our own
+ * trusted code — never trusting the model to read it off free text later (that's the exact
+ * security boundary triage.ts's collectIncidentTargets exists to enforce). sshd's "from <host>
+ * port <n>" format is consistent across "Failed password", "Invalid user", and "Accepted
+ * password"/"Accepted publickey" lines. isValidIp is the real gate: if the captured token isn't
+ * actually a plausible IP (shouldn't happen with sshd's real format, but never assume), this
+ * returns null rather than storing something unvalidated. sudo's own auth-failure lines have no
+ * remote IP at all (sudo is always local) — returns null for those too, correctly. */
+export function extractSourceIp(message: string): string | null {
+	const match = message.match(/\bfrom (\S+)\b/);
+	if (!match) return null;
+	const candidate = match[1]!;
+	return isValidIp(candidate) ? candidate : null;
+}
+
 export function parseLines(chunk: string): JournalEntry[] {
 	const entries: JournalEntry[] = [];
 	for (const line of chunk.split("\n")) {
@@ -83,7 +99,7 @@ export function createAuthModule(ctx: ModuleContext): Module {
 					module: "auth",
 					severity: classified.severity,
 					summary: classified.summary,
-					detail: entry,
+					detail: { ...entry, sourceIp: extractSourceIp(entry.MESSAGE ?? "") },
 				});
 			}
 		}
@@ -122,7 +138,10 @@ export function createAuthModule(ctx: ModuleContext): Module {
 							module: "auth",
 							severity: classified.severity,
 							summary: classified.summary,
-							detail: entry,
+							detail: {
+								...entry,
+								sourceIp: extractSourceIp(entry.MESSAGE ?? ""),
+							},
 						});
 					}
 				}

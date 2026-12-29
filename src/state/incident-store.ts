@@ -23,6 +23,33 @@ export interface IncidentRecord extends Incident {
 	status: IncidentReportStatus;
 	report: string;
 	emailed: boolean;
+	/** Human-confirmed "I looked at this" flag, independent of status/emailed — a generated
+	 * report can be read and still worth a manual check-off once acted on (or dismissed). */
+	reviewed: boolean;
+	/** Set alongside `report` when the triage agent's RESPONSE line names a target that actually
+	 * matched this incident's own evidence (see triage.ts's extractRecommendedAction) — never
+	 * from the model's say-so alone. Absent entirely for the common case of no actionable
+	 * recommendation. */
+	recommendedAction?: {
+		action:
+			| "kill_process"
+			| "block_ip"
+			| "quarantine_file"
+			| "kill_by_exe_path";
+		target: string;
+		rationale: string;
+	};
+	/** "pending" from the moment recommendedAction is set, until a human clicks the signed confirm
+	 * link in the report email (see web/server.ts's /api/respond-confirm) — "confirmed" briefly
+	 * while the action runs, then "executed" or "failed" (see responseError). Absent when there's
+	 * no recommendedAction. */
+	responseStatus?: "pending" | "confirmed" | "executed" | "failed";
+	/** Set only when responseStatus is "failed" — the real cause (e.g. "EPERM: process not owned
+	 * by this user" or sudo's password-required error for block_ip), never a generic message. */
+	responseError?: string;
+	/** Set when responseStatus moves to "confirmed"/"executed"/"failed" — when a human actually
+	 * clicked the link, distinct from `ts` (last-write time of the whole record). */
+	respondedAt?: string;
 	ts: string;
 }
 
@@ -58,6 +85,7 @@ export function insertIncident(
 		status: "pending",
 		report: "",
 		emailed: false,
+		reviewed: false,
 		ts: new Date().toISOString(),
 	};
 	appendFileSync(incidentsPath(store), `${JSON.stringify(record)}\n`);
@@ -70,7 +98,19 @@ export function insertIncident(
 export function updateIncident(
 	store: HistoryStore,
 	id: string,
-	patch: Partial<Pick<IncidentRecord, "status" | "report" | "emailed">>,
+	patch: Partial<
+		Pick<
+			IncidentRecord,
+			| "status"
+			| "report"
+			| "emailed"
+			| "reviewed"
+			| "recommendedAction"
+			| "responseStatus"
+			| "responseError"
+			| "respondedAt"
+		>
+	>,
 ): IncidentRecord | undefined {
 	const existing = getIncidentById(store, id);
 	if (!existing) return undefined;

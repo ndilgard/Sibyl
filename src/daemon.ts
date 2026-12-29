@@ -29,12 +29,25 @@ async function waitForDataDir(
 async function main() {
 	const config = loadConfig();
 	const primaryDataDir = config.dataDir;
+	const backupDataDir = config.backupDataDir;
 
-	const dataDirReady = await waitForDataDir(config.dataDir);
-	const degraded = !dataDirReady;
-	if (degraded) {
+	const primaryReady = await waitForDataDir(config.dataDir);
+	const degraded = !primaryReady;
+	let usingBackup = false;
+
+	if (degraded && backupDataDir && existsSync(backupDataDir)) {
 		console.warn(
-			`[startup] WARNING: ${config.dataDir} not available after 60s — starting in degraded mode. ` +
+			`[startup] WARNING: ${primaryDataDir} not available after 60s — falling back to ` +
+				`${backupDataDir} (NAS mirror). This is a real, persisted location, not a scratch dir, ` +
+				`but it may lag the primary: writes made here while the primary is down won't be ` +
+				`reconciled automatically once the primary returns — whatever sync job normally keeps ` +
+				`them aligned will need to catch up or be checked by hand.`,
+		);
+		config.dataDir = backupDataDir;
+		usingBackup = true;
+	} else if (degraded) {
+		console.warn(
+			`[startup] WARNING: ${primaryDataDir} not available after 60s — starting in degraded mode. ` +
 				`Baselines/alerts won't persist until it appears, but detection and email alerts still work.`,
 		);
 		// Fall back to a local dir so the daemon can still run (baselines just won't be on the NAS
@@ -80,15 +93,16 @@ async function main() {
 
 	if (degraded) {
 		// The 60s startup check has no visibility into transient blips (e.g. a CIFS mount
-		// dropping during suspend/resume) vs. a genuinely missing NAS. Once degraded, this
-		// process would otherwise stay pinned to /tmp/hids-fallback forever, silently going
-		// dark to the dashboard even after the mount comes back. Re-check periodically and
-		// exit non-zero so systemd's Restart=on-failure reattaches to the real dataDir.
+		// dropping during suspend/resume) vs. a genuinely missing NAS. Once degraded (on the backup
+		// mirror or on /tmp), this process would otherwise stay pinned there forever, silently going
+		// dark to the dashboard even after the mount comes back. Re-check periodically and exit
+		// non-zero so systemd's Restart=on-failure reattaches to the real dataDir.
 		const recheckMs = 5 * 60 * 1000;
 		const recheckTimer = setInterval(() => {
 			if (existsSync(primaryDataDir)) {
 				console.warn(
-					`[startup] ${primaryDataDir} is back — restarting to reattach (was degraded, writing to /tmp/hids-fallback).`,
+					`[startup] ${primaryDataDir} is back — restarting to reattach ` +
+						`(was degraded, writing to ${usingBackup ? backupDataDir : "/tmp/hids-fallback"}).`,
 				);
 				clearInterval(recheckTimer);
 				shutdown(1);

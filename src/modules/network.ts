@@ -49,6 +49,24 @@ export function extractPid(processField: string): number | null {
 	return match ? Number(match[1]) : null;
 }
 
+/** Basic IPv4/IPv6 shape validation. This is a real security boundary in more than one caller
+ * (triage.ts's tool-execution layer before a string reaches `Bun.spawnSync(["whois", ip])`;
+ * web/server.ts's respond-confirm route before a string reaches the block-ip script) — rejects
+ * hostnames, shell-metacharacter-bearing strings, and anything else that isn't a plausible IP,
+ * regardless of how the caller arrived at that string. Lives here (not in triage.ts, where it
+ * originated) so server.ts can use it too without a circular import through policy.ts. */
+export function isValidIp(s: string): boolean {
+	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+	const v4Match = s.match(ipv4);
+	if (v4Match) {
+		return v4Match.slice(1, 5).every((octet) => Number(octet) <= 255);
+	}
+	// Simplified IPv6: hex groups and ":" only, at least one "::" or enough groups — good enough
+	// to reject non-IP input without implementing the full RFC 4291 compression grammar.
+	const ipv6 = /^[0-9a-fA-F:]+$/;
+	return ipv6.test(s) && s.includes(":") && s.length >= 3;
+}
+
 /** Strips the port, handling both "1.2.3.4:443" and bracketed IPv6 "[2606:...]:443". */
 export function extractDestinationHost(peerAddress: string): string {
 	if (peerAddress.startsWith("[")) {

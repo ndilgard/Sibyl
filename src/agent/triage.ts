@@ -1,7 +1,16 @@
 import { existsSync } from "node:fs";
 import Anthropic from "@anthropic-ai/sdk";
 import { loadEnv } from "../alert/email.ts";
-import { buildIncidentReportEmail, type Finding } from "../alert/policy.ts";
+import {
+	buildIncidentReportEmail,
+	buildRespondConfirmUrl,
+	type Finding,
+} from "../alert/policy.ts";
+import {
+	extractDestinationHost,
+	extractPid,
+	isValidIp,
+} from "../modules/network.ts";
 import type { Module, ModuleContext } from "../modules/types.ts";
 import { correlateAlerts, type Incident } from "../state/correlate.ts";
 import { type Alert, getAlerts } from "../state/history-db.ts";
@@ -104,21 +113,7 @@ export function parseVerdict(raw: string): TriageResult | null {
 	};
 }
 
-/** Basic IPv4/IPv6 shape validation — this is the real security boundary, not a formality. Called
- * before any string reaches `Bun.spawnSync(["whois", ip])`; rejects hostnames, shell-metacharacter-
- * bearing strings, and anything else that isn't a plausible IP, regardless of how the model arrived
- * at that string. */
-export function isValidIp(s: string): boolean {
-	const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-	const v4Match = s.match(ipv4);
-	if (v4Match) {
-		return v4Match.slice(1, 5).every((octet) => Number(octet) <= 255);
-	}
-	// Simplified IPv6: hex groups and ":" only, at least one "::" or enough groups — good enough
-	// to reject non-IP input without implementing the full RFC 4291 compression grammar.
-	const ipv6 = /^[0-9a-fA-F:]+$/;
-	return ipv6.test(s) && s.includes(":") && s.length >= 3;
-}
+export { isValidIp } from "../modules/network.ts"; // re-exported: existing tests/callers import it from here
 
 /** A tool runner receives the model's raw tool-call input and returns the text to feed back into
  * the conversation. Each runner owns its own input validation — the loop below never inspects
@@ -462,7 +457,21 @@ For each module involved, a short paragraph of what that module's alert(s) actua
 NARRATIVE
 A few sentences tying the timeline and evidence together into one coherent story of what most likely happened and why it was correlated into a single incident — name the shared identifier that linked them. If the evidence doesn't actually support treating this as a real incident (a benign explanation ties every piece together), say so plainly here rather than manufacturing alarm.
 
-Respond with ONLY the report text in that exact three-section shape — no JSON, no markdown code fences, no preamble or sign-off before/after the three sections.`;
+After the three sections, on its own final line, add exactly one of:
+RESPONSE: {"action":"kill_process","target":"<pid>","rationale":"<why this specific pid, one sentence>"}
+RESPONSE: {"action":"kill_by_exe_path","target":"<exePath>","rationale":"<why this specific binary, one sentence>"}
+RESPONSE: {"action":"block_ip","target":"<ip>","rationale":"<why this specific ip, one sentence>"}
+RESPONSE: {"action":"quarantine_file","target":"<path>","rationale":"<why this specific file, one sentence>"}
+RESPONSE: {"action":"none"}
+
+Only recommend an action when a SPECIFIC pid, ip, or path actually appears in the alert detail above — never invent or guess one, and never recommend an action for a benign incident. "none" is the right answer for most incidents, including every incident whose narrative above concluded there's a benign explanation. target must be exactly the pid/ip/path string as it appears in the alert detail, nothing else.
+
+Guidance on which action fits which evidence:
+- block_ip applies just as much to an auth incident (a repeated/brute-force pattern of failed SSH logins from the same source) as to a network one — use the source ip from the alert detail the same way.
+- Prefer kill_by_exe_path over kill_process for a process-module finding when the concern is the BINARY itself (a deleted/suspicious-path executable that could respawn under a new pid after being killed once) — kill_process is for when the one specific running instance is the whole concern (e.g. a single runaway process), not when the binary itself is the problem.
+- quarantine_file is only for a fim finding that actually concluded real tampering (a trusted binary's hash changed, a watched file modified unexpectedly) — never for a "new file appeared" finding (often benign) or a deletion (there's nothing left to quarantine).
+
+Respond with ONLY the report text in that exact three-section shape followed by the RESPONSE line — no JSON anywhere else, no markdown code fences, no preamble or sign-off before/after.`;
 
 export function buildIncidentUserMessage(
 	incident: Incident,
@@ -510,6 +519,110 @@ export function validateIncidentReport(raw: string): string | null {
 		return null;
 	}
 	return trimmed;
+}
+
+export interface RecommendedAction {
+	action: "kill_process" | "block_ip" | "quarantine_file" | "kill_by_exe_path";
+	target: string;
+	rationale: string;
+}
+
+/** Every pid, ip, and file/exe path string actually present in an incident's own alert detail —
+ * the real evidence a recommended action's target is checked against below. Deliberately
+ * narrow: only structured fields a module itself populated (process.ts's `pid`/`exePath`,
+ * network.ts's `peerAddress`/`localAddress`/the pid embedded in its `process` field, fim.ts's
+ * `path`, auth.ts's own deterministically-extracted `sourceIp`) — never free-text scraped out of
+ * a summary or a raw log line, which would reopen the exact prompt-injection surface this
+ * boundary exists to close. */
+export function collectIncidentTargets(alerts: Alert[]): {
+	pids: Set<string>;
+	ips: Set<string>;
+	paths: Set<string>;
+} {
+	const pids = new Set<string>();
+	const ips = new Set<string>();
+	const paths = new Set<string>();
+
+	for (const alert of alerts) {
+		const detail = alert.detail as Record<string, unknown> | null;
+		if (!detail) continue;
+
+		if (typeof detail.pid === "string" && /^\d+$/.test(detail.pid)) {
+			pids.add(detail.pid);
+		}
+		if (typeof detail.process === "string") {
+			const pid = extractPid(detail.process);
+			if (pid !== null) pids.add(String(pid));
+		}
+		for (const field of ["peerAddress", "localAddress"]) {
+			const value = detail[field];
+			if (typeof value !== "string") continue;
+			const host = extractDestinationHost(value);
+			if (isValidIp(host)) ips.add(host);
+		}
+		// auth.ts's own extractSourceIp() already validated this at ingestion — re-validated
+		// here anyway (defense in depth, same posture as every other field in this function)
+		// rather than trusting that a stored value was never written by different code later.
+		if (typeof detail.sourceIp === "string" && isValidIp(detail.sourceIp)) {
+			ips.add(detail.sourceIp);
+		}
+		// fim.ts's own tamper/delete/new-file findings always carry the absolute path directly.
+		if (typeof detail.path === "string" && detail.path.startsWith("/")) {
+			paths.add(detail.path);
+		}
+		// process.ts's exePath can be null (a deleted binary whose link couldn't be read at
+		// all) — only a real, absolute path is a safe kill_by_exe_path target.
+		if (typeof detail.exePath === "string" && detail.exePath.startsWith("/")) {
+			paths.add(detail.exePath);
+		}
+	}
+
+	return { pids, ips, paths };
+}
+
+/** Parses the trailing `RESPONSE: {...}` line the model is instructed to append after the three
+ * report sections, and enforces the real security boundary: a recommendation is only trusted if
+ * its target actually appears in this incident's own alert evidence (see
+ * collectIncidentTargets). This is the same posture as isValidIp/check_package_ownership
+ * elsewhere in this file — the model's own claim is never sufficient by itself. Any parse
+ * failure, malformed shape, or evidence mismatch returns `{action: "none"}` — fail-safe to no
+ * recommendation, never a guess. */
+export function extractRecommendedAction(
+	raw: string,
+	alerts: Alert[],
+): RecommendedAction | null {
+	const match = raw.match(/RESPONSE:\s*(\{.*\})\s*$/s);
+	if (!match) return null;
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(match[1]!);
+	} catch {
+		return null;
+	}
+
+	if (typeof parsed !== "object" || parsed === null) return null;
+	const { action, target, rationale } = parsed as Record<string, unknown>;
+
+	if (action === "none") return null;
+	if (
+		action !== "kill_process" &&
+		action !== "block_ip" &&
+		action !== "quarantine_file" &&
+		action !== "kill_by_exe_path"
+	) {
+		return null;
+	}
+	if (typeof target !== "string" || target.length === 0) return null;
+	if (typeof rationale !== "string" || rationale.length === 0) return null;
+
+	const { pids, ips, paths } = collectIncidentTargets(alerts);
+	if (action === "kill_process" && !pids.has(target)) return null;
+	if (action === "block_ip" && !ips.has(target)) return null;
+	if (action === "quarantine_file" && !paths.has(target)) return null;
+	if (action === "kill_by_exe_path" && !paths.has(target)) return null;
+
+	return { action, target, rationale };
 }
 
 /** Reasons about a correlated group of alerts (an `Incident`, built by correlate.ts) and returns
@@ -666,9 +779,28 @@ export function createTriageModule(
 
 			updateIncident(db, stored.id, { status: "generated", report });
 
+			const recommendedAction = extractRecommendedAction(
+				report,
+				incidentAlerts,
+			);
+			if (recommendedAction) {
+				updateIncident(db, stored.id, {
+					recommendedAction,
+					responseStatus: "pending",
+				});
+			}
+
 			const { subject, text, html } = buildIncidentReportEmail(
 				incident,
 				report,
+				recommendedAction
+					? buildRespondConfirmUrl(
+							db,
+							config.web.port,
+							stored.id,
+							recommendedAction,
+						)
+					: null,
 			);
 			const sent = await recorder.sendReportEmail(subject, text, html);
 			if (sent) updateIncident(db, stored.id, { emailed: true });

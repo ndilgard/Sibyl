@@ -43,7 +43,7 @@ Module/severity/text filters over Recent Alerts and Suppressed Events, re-render
 from already-fetched data (`86ac173`). Bulk select + whitelist/unwhitelist actions and the
 Suppressed Events audit view (`2236d28`, `1abf59e`) came out of this same round of dashboard work.
 
-## 6. Cross-module correlation + investigation report generator — SCOPED
+## 6. Cross-module correlation + investigation report generator — DONE
 
 Right now each module fires alerts independently and the triage agent reasons about them one at
 a time. A related set of signals across modules — a FIM change followed seconds later by a new
@@ -56,20 +56,23 @@ detection-engineering job postings (case documentation, timeline reconstruction,
 indexing) — also the single most direct way to make Sibyl demonstrate end-to-end investigative
 reasoning, not just alert-and-forward.
 
-**Scoped 2026-10-27, IN PROGRESS.** Full design (correlation logic, time window, trigger,
-storage, email surfacing, build order) in `~/.claude/plans/hids-cross-module-correlation.md` —
-read that back before continuing, don't re-derive.
-
-Steps 1-5 done (2026-11-12): `src/state/identifiers.ts`, `src/state/correlate.ts` (union-find
+Steps 1-5 (2026-11-12): `src/state/identifiers.ts`, `src/state/correlate.ts` (union-find
 grouping so an incident can chain through more than one shared identifier), and
 `src/state/incident-store.ts` (append-only JSONL, mirrors `triage-store.ts`) all built and
-tested, plus `src/agent/triage.ts` now has `runIncidentReportConversation()` — turns a
-correlated `Incident` + its alerts into a three-section (timeline/evidence/narrative) report
-using the same tools and fail-safe contract as per-alert triage. 38 tests passing total across
-this item. Next: step 6, wire correlation into the triage cycle + new "Investigation Report"
-email template.
+tested, plus `src/agent/triage.ts` got `runIncidentReportConversation()` — turns a correlated
+`Incident` + its alerts into a three-section (timeline/evidence/narrative) report using the same
+tools and fail-safe contract as per-alert triage.
 
-## 7. Human-confirmed response recommendations
+Steps 6-7 (`f732cc2`, 2026-11-15): `correlateAndReport()` wired into `createTriageModule`'s
+`scanNow()` cycle — runs after the per-alert pass, skips alerts already folded into a recorded
+incident, generates the report, builds and sends the Investigation Report email via
+`buildIncidentReportEmail()`, marks the incident `emailed`. Fail-safe on report-generation
+failure: records `status: "unreviewed"` with the error as the report text rather than dropping
+the incident. Refined since with same-module flood grouping (`cea1608`) and readable alert
+formatting (`81370f2`). The reviewed-checkbox + bulk-select dashboard work on
+`incident-reviewed-checkbox` (2026-12-28) is the UI layer on top of this.
+
+## 7. Human-confirmed response recommendations — DONE
 
 HIDS is deliberately detection-only — autonomous containment (killing a process, isolating the
 host) was already considered and rejected as high-risk, and would undercut the design's own
@@ -79,25 +82,63 @@ A safer middle ground: the triage agent drafts a specific recommended response (
 signed-link click-to-confirm pattern already used for whitelist-confirm. Gets the "automated
 response" capability recruiters look for without ever letting the LLM take action on its own.
 
-## 8. Scheduled hunt mode
+**Built 2026-12-28** (`incident-reviewed-checkbox` branch). The report-generation prompt now
+asks for a trailing `RESPONSE: {...}` line; `extractRecommendedAction()` in triage.ts parses it
+and enforces the real security boundary — a kill_process/block_ip target is only trusted if it
+actually appears in the incident's own alert evidence (`collectIncidentTargets()`), never from
+the model's say-so alone. Stored on `IncidentRecord` (`recommendedAction`/`responseStatus`/
+`responseError`/`respondedAt`), surfaced in the report email via a signed one-time confirm link
+(`buildRespondConfirmUrl()`, signed over `id:action:target` so a since-changed recommendation
+can't be fired by a stale link), executed on confirm by `/api/respond-confirm` in server.ts
+(mirrors whitelist-confirm's GET/POST shape exactly) via `executeRecommendedAction()`. Dashboard
+shows the recommendation + outcome, now with its own confirm button alongside the email link
+(2026-12-28 — Nate's explicit call to add the button on top of, not instead of, the email; GET
+`/api/incidents` computes a respondToken on the fly for pending recommendations so the dashboard
+can hit the identical `/api/respond-confirm` endpoint, same one-time/evidence-bound guarantees,
+just a second way to reach it).
+
+Privilege model, settled 2026-12-28: `hids.service` is meant to run unprivileged (`nate`) by
+design — the daemon parses attacker-influenced data and runs an LLM with tool access, so it
+stays as narrow as possible rather than running as root. (**Correction, same day:** both unit
+files were actually missing `User=nate` the whole time — with no override, a system-scope unit
+runs as root by default, so the daemon had really been running as full root since it was first
+deployed, not unprivileged as this section originally claimed. Found while restarting the
+dashboard for #11's password; fixed by adding `User=nate` to `systemd/hids.service` and
+`systemd/hids-dashboard.service`. Checked first that nothing silently breaks: the system journal
+is readable by `nate` without a group change — confirmed with a live read showing `sudo`-source
+entries — and `process.ts`'s `/proc/<pid>/exe` scan already has a deliberate `catch` for
+`EACCES` on other users' processes (skip, don't crash), so losing visibility into root-owned
+processes is the originally-intended trade-off, not a new gap.) Each privileged action instead
+gets its own single-purpose, input-revalidating wrapper script with a sudoers line scoped to
+that exact path:
+- `kill_process` tries a plain unprivileged `process.kill()` first (works outright against any
+  process `nate` owns — covers a real class of cases: a compromised user-level cron job, a
+  malicious npm postinstall script, a browser exploit payload). On `EPERM` it falls back to
+  `hids-kill-pid.sh` (repo root) — re-validates the pid itself, refuses pid 1 outright regardless
+  of what the caller claims matched the evidence, then `kill -9`.
+- `block_ip` always needs root — `hids-block-ip.sh` (repo root) re-validates the IP itself, then
+  runs `iptables`.
+
+Both sudoers entries added by Nate 2026-12-28 and confirmed working (`sudo -n -l | grep -i
+hids`, plus a harmless `sudo -n` smoke test against each script). Fully live.
+
+## 8. Scheduled hunt mode — SCOPED
 
 Every existing module (and the correlation/triage layer above) is reactive — it only reasons
 about things that already tripped a detection. A hunt mode would run on a schedule (e.g. nightly)
 and have the triage agent proactively query historical data/baselines for anomalies that never
 crossed an alert threshold on their own — the "go looking" complement to "wait for something to
-trip." Bigger lift than 6 or 7 since it needs a baseline/history store to query against rather
-than reacting to a single event; lower priority until the reactive path is mature.
+trip."
 
-**Open design question, not yet decided:** how the agent judges "anomaly" once the history store
-exists. Two options, not both at once:
-- **LLM-judged** (same pattern as today's event-triggered triage, just run on a schedule instead)
-  — smaller lift, reuses existing tooling/fail-safe contract.
-- **Statistical anomaly scoring** (baseline normal behavior, flag deviation via z-scores/clustering
-  on process/network features) — bigger lift, needs feature engineering and tuning, and risks the
-  same false-positive spiral the rule-based modules already fight if not tuned carefully.
+**Decided 2026-12-24:** LLM-judged (not statistical anomaly scoring — smaller lift, reuses
+existing tooling/fail-safe contract), and **no new history/time-series store needed** — a spike
+confirmed the agent can reason over existing data (`alerts.jsonl`, current baselines, whitelist
+rules) as long as it's pruned before reaching the model, not raw-dumped (41,911-entry network
+baseline + 21,648 alerts blew the token budget on the first attempt; a pruned second attempt
+succeeded and found 6 real findings, ~$0.075/run). Full design, spike results, and build order in
+`~/.claude/plans/hids-scheduled-hunt-mode.md` — read that back before starting, don't re-derive.
 
-Start with LLM-judged when this item's turn comes. Only add statistical scoring later if LLM-judged
-proves too noisy or misses things a human would catch — don't build both up front.
+Not started yet.
 
 ## 9. Whitelist prefix matching — SCOPED
 
@@ -112,6 +153,83 @@ rule after an update, not a *structurally broken* one) and don't need this fix.
 dashboard checkbox, test plan, migration of the dead Claude Code rule) in
 `~/.claude/plans/hids-whitelist-prefix-matching.md` — read that back before starting, don't
 re-derive.
+
+## 10. Additional response-action types — DONE
+
+Extended #7: auth and fim findings previously had no response action at all (only process/
+network findings produced a pid or IP to act on), and `kill_process` only ever killed one pid
+even when malware respawns under a new one. Three additions, built 2026-12-28:
+
+1. **`block_ip` for auth findings** (not a new action type — extends the existing one).
+   `extractSourceIp()` in auth.ts now parses the source IP deterministically out of sshd's own
+   "from <host> port <n>" log format at ingestion, validated through `isValidIp()` before
+   storage into a structured `detail.sourceIp` field; `collectIncidentTargets()` picks it up.
+   No new script, no new sudoers line — `hids-block-ip.sh` already handles any validated IP.
+2. **`quarantine_file`** — fim tamper findings (target = `detail.path`). New
+   `hids-quarantine-file.sh`: chmod 000 + move into a quarantine dir (`/var/lib/hids-quarantine`,
+   overridable via `HIDS_QUARANTINE_DIR` for tests), with a hardcoded refuse-list for paths the
+   host can't lose (`/usr/bin/bash`, `systemd`, etc. — same spirit as `hids-kill-pid.sh` refusing
+   pid 1).
+3. **`kill_by_exe_path`** — process findings where the binary itself is the concern (target =
+   `detail.exePath`). New `hids-kill-by-path.sh`, scans every process's own exe symlink (not a
+   trusted pid list) for a match and kills every one found, catching malware that respawns under
+   a new pid. Always goes through the privileged script (no unprivileged fast path — needs to
+   see other users' processes to find every match).
+
+`collectIncidentTargets()`/`extractRecommendedAction()` in triage.ts, the report prompt, the
+dashboard's response-line rendering, and `executeRecommendedAction()`'s routing in server.ts all
+extended to cover both new action types, same evidence-matching security boundary as #7.
+Full design doc: `~/.claude/plans/hids-additional-response-actions.md`.
+
+Both sudoers lines added by Nate 2026-12-28 and confirmed end-to-end: `sudo -n -l | grep -i
+hids` lists all four scripts (block-ip, kill-pid, quarantine-file, kill-by-path), and a harmless
+`sudo -n` smoke test against each new script reached its own validation error rather than a
+password prompt. All four response actions are fully live.
+
+## 11. Dashboard authentication — DONE
+
+The dashboard served LAN-reachable with zero auth from the start — anyone on the home network
+could view alerts/incidents, and after #7/#10, click the kill/block/quarantine confirm buttons
+too. Nate explicitly deferred this discussion until after the dashboard confirm button existed
+(2026-12-28 — "Let's talk about dashboard login after that"), then picked it back up the same day.
+
+**Built 2026-12-28.** A single username+password (still a single-user home dashboard, not a
+multi-account system — the username exists so a password manager saves/fills it as a normal
+credential pair, not for separate accounts) — `hids set-dashboard-password` prompts
+interactively (username in plain text, password hidden, no new dependency) and writes the
+username plus a scrypt hash+salt to a KEY=VALUE credentials file, chmod 600, same shape as the
+existing Gmail/Anthropic credential files. server.ts refuses to start the dashboard at all if
+that file is missing/malformed, rather than silently falling back to no auth — unlike email
+(optional, degrades gracefully), auth is the whole point here. Username is checked with a
+constant-time compare (`verifyUsername`) even though it isn't secret, same posture as the
+password check.
+
+GET/POST `/login` checks the password and sets an HttpOnly, SameSite=Strict session cookie — a
+stateless HMAC-signed token (expiry + signature, no server-side session store). 30-day sliding
+expiry, renewed on every authenticated request, per Nate's choice. POST `/logout` clears it.
+Every other route now requires the cookie, **except** the whitelist/respond confirm links
+(`/api/whitelist-confirm`, `/api/respond-confirm`), which keep their own separate, already-
+signed, evidence-bound one-time-use boundary (link-auth.ts) and deliberately stay reachable
+without a dashboard login — so a confirm link still works from a phone that was never logged
+into the dashboard in a browser.
+
+New `src/web/session-auth.ts` holds the password hashing (scrypt, `node:crypto`) and session
+token signing, kept separate from `link-auth.ts`'s one-time action-link signing — different
+purpose, different lifetime.
+
+Still plain HTTP, no TLS — accepted tradeoff since the dashboard stays LAN-only, no plan to
+port-forward (Nate confirmed 2026-12-28). Add TLS first if that ever changes.
+
+Login page renamed from "HIDS dashboard" to "Sibyl" per Nate's feedback after first real login,
+matching the dashboard's own "Sibyl Dashboard" heading.
+
+Both `hids.service`/`hids-dashboard.service` were also found, same day, to actually be running
+as root the whole time (missing `User=nate` in the system unit files — see the correction note
+in #7 above) — fixed in the same pass, confirmed via `ps` showing `nate` instead of `root`.
+
+**Done, live, and confirmed working end-to-end 2026-12-28:** Nate ran `hids
+set-dashboard-password` (username + password), restarted `hids-dashboard.service`, and logged in
+successfully through a real browser.
 
 ## Other ideas raised in passing (not yet scoped)
 

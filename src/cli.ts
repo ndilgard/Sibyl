@@ -1,5 +1,13 @@
 #!/usr/bin/env bun
-import { existsSync, unlinkSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { createMailer } from "./alert/email.ts";
 import { AlertRecorder, safeCreateMailer } from "./alert/policy.ts";
 import { loadConfig } from "./config.ts";
@@ -12,6 +20,7 @@ import type { Module } from "./modules/types.ts";
 import { getAlerts, getScanStatus, openHistoryDb } from "./state/history-db.ts";
 import { createPackageLookup } from "./state/package-ownership.ts";
 import { createSignatureDbStore } from "./state/signature-db-store.ts";
+import { hashPassword } from "./web/session-auth.ts";
 
 const BASELINE_FILES: Record<string, string | null> = {
 	fim: "baseline-fim.json",
@@ -162,6 +171,81 @@ async function cmdTestEmail() {
 	console.log("Sent. Check your inbox.");
 }
 
+/** Reads one line from stdin without echoing it to the terminal — no readline-internals hack,
+ * no new dependency, just raw-mode stdin read a character at a time. Only used interactively
+ * (hids set-dashboard-password); never in a script/pipe context. */
+function promptHiddenPassword(label: string): Promise<string> {
+	process.stdout.write(label);
+	return new Promise((resolve) => {
+		const stdin = process.stdin;
+		const wasRaw = stdin.isTTY ? stdin.isRaw : undefined;
+		if (stdin.isTTY) stdin.setRawMode(true);
+		stdin.resume();
+		stdin.setEncoding("utf8");
+		let input = "";
+		const onData = (chunk: string) => {
+			for (const char of chunk) {
+				if (char === "\n" || char === "\r") {
+					stdin.removeListener("data", onData);
+					if (stdin.isTTY) stdin.setRawMode(wasRaw ?? false);
+					stdin.pause();
+					process.stdout.write("\n");
+					resolve(input);
+					return;
+				}
+				if (char === "\u0003") process.exit(130); // Ctrl+C
+				if (char === "\u007f" || char === "\b") {
+					input = input.slice(0, -1);
+					continue;
+				}
+				input += char;
+			}
+		};
+		stdin.on("data", onData);
+	});
+}
+
+async function cmdSetDashboardPassword() {
+	const config = loadConfig();
+
+	const rl = createInterface({ input: process.stdin, output: process.stdout });
+	const username = (await rl.question("Dashboard username: ")).trim();
+	rl.close();
+	if (!username) {
+		console.error("Username can't be empty. Nothing was changed.");
+		process.exit(1);
+	}
+
+	const password = await promptHiddenPassword("New dashboard password: ");
+	if (password.length < 8) {
+		console.error(
+			"Password must be at least 8 characters. Nothing was changed.",
+		);
+		process.exit(1);
+	}
+	const confirm = await promptHiddenPassword("Confirm password: ");
+	if (password !== confirm) {
+		console.error("Passwords didn't match. Nothing was changed.");
+		process.exit(1);
+	}
+
+	const { hash, salt } = hashPassword(password);
+	const path = config.dashboardPasswordEnvPath;
+	const dir = dirname(path);
+	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		path,
+		`DASHBOARD_USERNAME=${username}\nDASHBOARD_PASSWORD_HASH=${hash}\nDASHBOARD_PASSWORD_SALT=${salt}\n`,
+	);
+	chmodSync(path, 0o600);
+
+	console.log(`Dashboard username/password set (${path}).`);
+	console.log(
+		"Restart the dashboard for it to take effect: sudo systemctl restart hids-dashboard.service",
+	);
+	process.exit(0);
+}
+
 async function cmdDaemon() {
 	await import("./daemon.ts");
 }
@@ -190,6 +274,8 @@ async function main() {
 			return cmdConfig();
 		case "test-email":
 			return cmdTestEmail();
+		case "set-dashboard-password":
+			return cmdSetDashboardPassword();
 		case "daemon":
 			return cmdDaemon();
 		case "start":
@@ -209,6 +295,8 @@ Commands:
   alerts [--since] [--module]  List recorded alerts
   config                    Print resolved config
   test-email                Send a test alert email
+  set-dashboard-password    Set/change the dashboard login password (prompts interactively,
+                            never echoed) — must be set once before the dashboard will start
   daemon                    Run the foreground daemon (systemd execs this)
   start|stop|restart        Control the systemd --user service`);
 			process.exit(command ? 1 : 0);

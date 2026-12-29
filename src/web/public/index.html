@@ -121,6 +121,7 @@
   details.section[open] summary::before { transform: rotate(90deg); }
   .bulk-actions { margin: 0.5rem 0; }
   .bulk-actions button:disabled { opacity: 0.5; cursor: default; }
+  .bulk-status { margin-left: 0.5rem; font-size: 0.8rem; color: var(--ok); }
   input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; }
   .filter-bar { display: flex; gap: 1.25rem; align-items: flex-end; flex-wrap: wrap; margin-top: 1rem; }
   .filter-bar label {
@@ -156,6 +157,8 @@
   .inc-status.pending { color: var(--warn); }
   .inc-status.unreviewed { color: var(--crit); }
   .inc-emailed { font-size: 0.75rem; color: var(--muted); }
+  .inc-reviewed { display: flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; color: var(--muted); }
+  .inc-response { margin-top: 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--border); font-size: 0.85rem; color: var(--muted); }
   .incident .report {
     padding: 0 0.9rem 0.9rem;
     white-space: pre-wrap;
@@ -168,7 +171,15 @@
 </style>
 </head>
 <body>
-  <h1>Sibyl Dashboard</h1>
+  <div style="display:flex;align-items:center;justify-content:space-between">
+    <h1>Sibyl Dashboard</h1>
+    <!-- False positive: static HTML in a Bun app, no Django anywhere in the stack. No CSRF
+    token needed either way — the session cookie is SameSite=Strict, so a cross-site page can't
+    get it sent along with a forged POST, and the worst a forged /logout would do is log the
+    user out, not mutate anything. -->
+    <!-- nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -->
+    <form method="POST" action="/logout"><button type="submit">Log out</button></form>
+  </div>
   <div id="liveness-banner" class="banner liveness ok">Loading…</div>
   <div id="banner" class="banner clear">Loading…</div>
   <div id="remote-banner" class="banner remote unknown" style="display:none"></div>
@@ -204,26 +215,41 @@
 
   <details class="section" open>
     <summary>Correlation Reports</summary>
+    <div class="bulk-actions">
+      <label><input type="checkbox" onchange="toggleSelectAllIncidents(this.checked)" /> Select all</label>
+      <button type="button" id="bulk-review-btn" onclick="bulkMarkIncidents(true)" disabled>Mark Reviewed (0)</button>
+      <button type="button" id="bulk-unreview-btn" onclick="bulkMarkIncidents(false)" disabled>Mark Unreviewed (0)</button>
+      <span class="bulk-status" id="incidents-bulk-status"></span>
+    </div>
     <div id="incidents"></div>
   </details>
 
   <details class="section" open>
     <summary>Recent Alerts</summary>
     <div class="bulk-actions">
+      <label><input type="checkbox" onchange="toggleSelectAllAlerts(this.checked)" /> Select all</label>
       <button type="button" id="bulk-whitelist-btn" onclick="bulkWhitelist()" disabled>Whitelist Selected (0)</button>
+      <span class="bulk-status" id="alerts-bulk-status"></span>
     </div>
     <div id="alerts"></div>
   </details>
 
   <details class="section">
     <summary>Whitelist</summary>
+    <div class="bulk-actions">
+      <label><input type="checkbox" onchange="toggleSelectAllWhitelist(this.checked)" /> Select all</label>
+      <button type="button" id="bulk-delete-whitelist-btn" onclick="bulkDeleteWhitelist()" disabled>Remove Selected (0)</button>
+      <span class="bulk-status" id="whitelist-bulk-status"></span>
+    </div>
     <div id="whitelist"></div>
   </details>
 
   <details class="section">
     <summary>Suppressed Events</summary>
     <div class="bulk-actions">
+      <label><input type="checkbox" onchange="toggleSelectAllSuppressed(this.checked)" /> Select all</label>
       <button type="button" id="bulk-unwhitelist-btn" onclick="bulkUnwhitelist()" disabled>Unwhitelist Selected (0)</button>
+      <span class="bulk-status" id="suppressed-bulk-status"></span>
     </div>
     <div id="suppressed"></div>
   </details>
@@ -240,13 +266,18 @@ function formatDuration(ms) {
 const WHITELISTABLE_MODULES = ['network', 'fim', 'process'];
 let alertsById = new Map();
 let suppressedById = new Map();
+let incidentsById = new Map();
 const selectedAlertIds = new Set();
 const selectedSuppressedIds = new Set();
+const selectedIncidentIds = new Set();
+const selectedWhitelistIds = new Set();
 
 // Full, unfiltered data from the last poll — filtering re-renders from these instead of
 // re-fetching, so typing in the search box doesn't hit the network on every keystroke.
 let lastAlerts = [];
 let lastSuppressed = [];
+let lastIncidents = [];
+let lastWhitelist = [];
 let lastWhitelistById = new Map();
 
 function passesFilters(a) {
@@ -280,6 +311,52 @@ function toggleSuppressedSelect(id, checked) {
   updateBulkButtons();
 }
 
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleIncidentSelect(id, checked) {
+  if (checked) selectedIncidentIds.add(id); else selectedIncidentIds.delete(id);
+  updateBulkButtons();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleWhitelistSelect(id, checked) {
+  if (checked) selectedWhitelistIds.add(id); else selectedWhitelistIds.delete(id);
+  updateBulkButtons();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleSelectAllIncidents(checked) {
+  if (checked) { for (const inc of lastIncidents) selectedIncidentIds.add(inc.id); }
+  else { for (const inc of lastIncidents) selectedIncidentIds.delete(inc.id); }
+  renderIncidents(lastIncidents);
+  updateBulkButtons();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleSelectAllAlerts(checked) {
+  const rows = lastAlerts.filter(passesFilters).filter(a => WHITELISTABLE_MODULES.includes(a.module));
+  if (checked) { for (const a of rows) selectedAlertIds.add(a.id); }
+  else { for (const a of rows) selectedAlertIds.delete(a.id); }
+  renderAlertsTable();
+  updateBulkButtons();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleSelectAllSuppressed(checked) {
+  const rows = lastSuppressed.filter(passesFilters).filter(a => lastWhitelistById.has(a.whitelistRuleId));
+  if (checked) { for (const a of rows) selectedSuppressedIds.add(a.id); }
+  else { for (const a of rows) selectedSuppressedIds.delete(a.id); }
+  renderSuppressedTable();
+  updateBulkButtons();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onchange= attributes rendered into the DOM
+function toggleSelectAllWhitelist(checked) {
+  if (checked) { for (const r of lastWhitelist) selectedWhitelistIds.add(r.id); }
+  else { for (const r of lastWhitelist) selectedWhitelistIds.delete(r.id); }
+  renderWhitelistTable();
+  updateBulkButtons();
+}
+
 function updateBulkButtons() {
   const wlBtn = document.getElementById('bulk-whitelist-btn');
   wlBtn.disabled = selectedAlertIds.size === 0;
@@ -288,6 +365,18 @@ function updateBulkButtons() {
   const unwlBtn = document.getElementById('bulk-unwhitelist-btn');
   unwlBtn.disabled = selectedSuppressedIds.size === 0;
   unwlBtn.textContent = `Unwhitelist Selected (${selectedSuppressedIds.size})`;
+
+  const revBtn = document.getElementById('bulk-review-btn');
+  revBtn.disabled = selectedIncidentIds.size === 0;
+  revBtn.textContent = `Mark Reviewed (${selectedIncidentIds.size})`;
+
+  const unrevBtn = document.getElementById('bulk-unreview-btn');
+  unrevBtn.disabled = selectedIncidentIds.size === 0;
+  unrevBtn.textContent = `Mark Unreviewed (${selectedIncidentIds.size})`;
+
+  const delWlBtn = document.getElementById('bulk-delete-whitelist-btn');
+  delWlBtn.disabled = selectedWhitelistIds.size === 0;
+  delWlBtn.textContent = `Remove Selected (${selectedWhitelistIds.size})`;
 }
 
 // biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
@@ -305,13 +394,17 @@ async function bulkWhitelist() {
     seen.add(key);
     rules.push({ module: a.module, field, value });
   }
-  await Promise.all(rules.map(r => fetch('/api/whitelist', {
+  const results = await Promise.all(rules.map(r => fetch('/api/whitelist', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(r),
-  })));
+  }).then(res => res.ok)));
+  const failed = results.filter(ok => !ok).length;
   selectedAlertIds.clear();
   refresh();
+  flashStatus('alerts-bulk-status',
+    failed ? `${rules.length - failed}/${rules.length} whitelisted, ${failed} failed` : `${rules.length} rule(s) added`,
+    failed > 0);
 }
 
 // biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
@@ -321,9 +414,22 @@ async function bulkUnwhitelist() {
     const a = suppressedById.get(id);
     if (a?.whitelistRuleId) ruleIds.add(a.whitelistRuleId);
   }
-  await Promise.all([...ruleIds].map(rid => fetch(`/api/whitelist/${rid}`, { method: 'DELETE' })));
+  const results = await Promise.all([...ruleIds].map(rid => fetch(`/api/whitelist/${rid}`, { method: 'DELETE' }).then(res => res.ok)));
+  const failed = results.filter(ok => !ok).length;
   selectedSuppressedIds.clear();
   refresh();
+  flashStatus('suppressed-bulk-status',
+    failed ? `${ruleIds.size - failed}/${ruleIds.size} unwhitelisted, ${failed} failed` : `${ruleIds.size} rule(s) removed`,
+    failed > 0);
+}
+
+function flashStatus(id, text, isError) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.style.color = isError ? 'var(--crit)' : 'var(--ok)';
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => { el.textContent = ''; }, 4000);
 }
 
 function escapeHtml(s) {
@@ -376,21 +482,75 @@ async function removeRule(id) {
   refresh();
 }
 
+// biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
+async function confirmResponse(id, token, buttonEl) {
+  if (!confirm('This will actually run on the host right now. Confirm?')) return;
+  buttonEl.disabled = true;
+  await fetch('/api/respond-confirm', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ id, token }),
+  });
+  refresh();
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
+async function bulkMarkIncidents(reviewed) {
+  const ids = [...selectedIncidentIds];
+  const results = await Promise.all(ids.map(id => fetch(`/api/incidents/${id}/review`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ reviewed }),
+  }).then(res => res.ok)));
+  const failed = results.filter(ok => !ok).length;
+  selectedIncidentIds.clear();
+  refresh();
+  flashStatus('incidents-bulk-status',
+    failed
+      ? `${ids.length - failed}/${ids.length} marked ${reviewed ? 'reviewed' : 'unreviewed'}, ${failed} failed`
+      : `${ids.length} marked ${reviewed ? 'reviewed' : 'unreviewed'}`,
+    failed > 0);
+}
+
+// biome-ignore lint/correctness/noUnusedVariables: called from onclick= attributes rendered into the DOM
+async function bulkDeleteWhitelist() {
+  const ids = [...selectedWhitelistIds];
+  const results = await Promise.all(ids.map(id => fetch(`/api/whitelist/${id}`, { method: 'DELETE' }).then(res => res.ok)));
+  const failed = results.filter(ok => !ok).length;
+  selectedWhitelistIds.clear();
+  refresh();
+  flashStatus('whitelist-bulk-status',
+    failed ? `${ids.length - failed}/${ids.length} removed, ${failed} failed` : `${ids.length} rule(s) removed`,
+    failed > 0);
+}
+
 async function refresh() {
-  const [status, alerts, remote, liveness, whitelist, suppressed, incidents] = await Promise.all([
-    fetch('/api/status').then(r => r.json()),
-    fetch('/api/alerts?limit=50').then(r => r.json()),
-    fetch('/api/heartbeat-remote').then(r => r.json()),
-    fetch('/api/liveness').then(r => r.json()),
-    fetch('/api/whitelist').then(r => r.json()),
-    fetch('/api/alerts?suppressed=true&limit=100').then(r => r.json()),
-    fetch('/api/incidents?limit=50').then(r => r.json()),
+  const responses = await Promise.all([
+    fetch('/api/status'),
+    fetch('/api/alerts?limit=50'),
+    fetch('/api/heartbeat-remote'),
+    fetch('/api/liveness'),
+    fetch('/api/whitelist'),
+    fetch('/api/alerts?suppressed=true&limit=100'),
+    fetch('/api/incidents?limit=50'),
   ]);
+  // The session cookie renews on every authenticated request, so this should only ever fire if
+  // the tab was left open with nothing fetched for the full 30-day window — but if it does,
+  // reload to the login page rather than silently rendering an empty/broken dashboard.
+  if (responses.some(r => r.status === 401)) {
+    window.location.href = '/login';
+    return;
+  }
+  const [status, alerts, remote, liveness, whitelist, suppressed, incidents] =
+    await Promise.all(responses.map(r => r.json()));
   alertsById = new Map(alerts.map(a => [a.id, a]));
   suppressedById = new Map(suppressed.map(a => [a.id, a]));
+  incidentsById = new Map(incidents.map(i => [i.id, i]));
   const whitelistById = new Map(whitelist.map(r => [r.id, r]));
   lastAlerts = alerts;
   lastSuppressed = suppressed;
+  lastIncidents = incidents;
+  lastWhitelist = whitelist;
   lastWhitelistById = whitelistById;
 
   // Drop selections for rows that dropped out of the current page (whitelisted, aged out of the
@@ -398,6 +558,8 @@ async function refresh() {
   // bulk-action count would silently include rows no longer on screen.
   for (const id of selectedAlertIds) if (!alertsById.has(id)) selectedAlertIds.delete(id);
   for (const id of selectedSuppressedIds) if (!suppressedById.has(id)) selectedSuppressedIds.delete(id);
+  for (const id of selectedIncidentIds) if (!incidentsById.has(id)) selectedIncidentIds.delete(id);
+  for (const id of selectedWhitelistIds) if (!whitelistById.has(id)) selectedWhitelistIds.delete(id);
 
   const livenessBanner = document.getElementById('liveness-banner');
   if (liveness.likelyDown) {
@@ -446,32 +608,8 @@ async function refresh() {
   `).join('') || '<div class="empty">No scans recorded yet.</div>';
 
   renderAlertsTable();
-  renderIncidents(incidents);
-
-  const whitelistDiv = document.getElementById('whitelist');
-  if (whitelist.length === 0) {
-    whitelistDiv.innerHTML = '<div class="empty">No whitelist rules.</div>';
-  } else {
-    whitelistDiv.innerHTML = `
-      <table>
-        <thead><tr><th>Module</th><th>Field</th><th>Value</th><th>Note</th><th>Matches</th><th>Last matched</th><th></th></tr></thead>
-        <tbody>
-          ${whitelist.map(r => `
-            <tr>
-              <td>${r.module}</td>
-              <td>${escapeHtml(r.field)}</td>
-              <td>${escapeHtml(r.value)}</td>
-              <td>${r.note ? escapeHtml(r.note) : ''}</td>
-              <td>${r.matchCount}</td>
-              <td>${r.lastMatchedAt ? new Date(r.lastMatchedAt).toLocaleString() : 'never'}</td>
-              <td><button type="button" onclick="removeRule('${r.id}')">Remove</button></td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-    `;
-  }
-
+  renderIncidents(lastIncidents);
+  renderWhitelistTable();
   renderSuppressedTable();
 
   updateBulkButtons();
@@ -530,19 +668,64 @@ function renderIncidents(incidents) {
     const reportBody = inc.report
       ? escapeHtml(inc.report).replace(/\n/g, '<br>')
       : '<span class="empty">No report text yet.</span>';
+    const actionLabel = (action) => {
+      if (action.action === 'kill_process') return `kill PID ${action.target}`;
+      if (action.action === 'kill_by_exe_path') return `kill all processes running ${action.target}`;
+      if (action.action === 'quarantine_file') return `quarantine ${action.target}`;
+      return `block ${action.target}`;
+    };
+    const responseLine = inc.recommendedAction
+      ? `<div class="inc-response">Recommended: ${escapeHtml(actionLabel(inc.recommendedAction))} — ${
+          inc.responseStatus === 'executed' ? `executed ${inc.respondedAt ? new Date(inc.respondedAt).toLocaleString() : ''}`
+          : inc.responseStatus === 'failed' ? `failed: ${escapeHtml(inc.responseError || 'unknown error')}`
+          : inc.responseStatus === 'confirmed' ? 'confirming…'
+          : inc.respondToken
+            ? `pending <button type="button" onclick="event.stopPropagation(); confirmResponse('${inc.id}', '${inc.respondToken}', this)">Confirm &amp; run</button>`
+            : 'pending — check email'
+        }</div>`
+      : '';
     return `
       <details class="incident">
         <summary>
+          <input type="checkbox" onclick="event.stopPropagation()" ${selectedIncidentIds.has(inc.id) ? 'checked' : ''} onchange="toggleIncidentSelect('${inc.id}', this.checked)" />
           <span class="inc-modules">${inc.modules.map(escapeHtml).join(' + ')}</span>
           <span class="inc-count">${inc.alertIds.length} alert(s)</span>
           <span>${new Date(inc.windowStart).toLocaleString()} – ${new Date(inc.windowEnd).toLocaleTimeString()}</span>
           <span class="inc-emailed">${inc.emailed ? 'emailed' : 'not yet emailed'}</span>
           <span class="inc-status ${inc.status}">${statusLabel}</span>
+          <span class="inc-reviewed">${inc.reviewed ? 'Reviewed' : 'Not reviewed'}</span>
         </summary>
-        <div class="report">${reportBody}</div>
+        <div class="report">${reportBody}${responseLine}</div>
       </details>
     `;
   }).join('');
+}
+
+function renderWhitelistTable() {
+  const whitelistDiv = document.getElementById('whitelist');
+  if (lastWhitelist.length === 0) {
+    whitelistDiv.innerHTML = '<div class="empty">No whitelist rules.</div>';
+    return;
+  }
+  whitelistDiv.innerHTML = `
+    <table>
+      <thead><tr><th></th><th>Module</th><th>Field</th><th>Value</th><th>Note</th><th>Matches</th><th>Last matched</th><th></th></tr></thead>
+      <tbody>
+        ${lastWhitelist.map(r => `
+          <tr>
+            <td><input type="checkbox" ${selectedWhitelistIds.has(r.id) ? 'checked' : ''} onchange="toggleWhitelistSelect('${r.id}', this.checked)" /></td>
+            <td>${r.module}</td>
+            <td>${escapeHtml(r.field)}</td>
+            <td>${escapeHtml(r.value)}</td>
+            <td>${r.note ? escapeHtml(r.note) : ''}</td>
+            <td>${r.matchCount}</td>
+            <td>${r.lastMatchedAt ? new Date(r.lastMatchedAt).toLocaleString() : 'never'}</td>
+            <td><button type="button" onclick="removeRule('${r.id}')">Remove</button></td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>
+  `;
 }
 
 function renderSuppressedTable() {

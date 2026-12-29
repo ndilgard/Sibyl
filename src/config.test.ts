@@ -9,6 +9,7 @@ function baseConfig(overrides: Partial<HidsConfig> = {}): HidsConfig {
 	return {
 		dataDir: "/mnt/omv/HIDS",
 		gmailEnvPath: "credentials/gmail-smtp.env",
+		dashboardPasswordEnvPath: undefined as unknown as string,
 		web: { host: "0.0.0.0", port: 8787 },
 		fim: {
 			watchPaths: [],
@@ -154,6 +155,20 @@ describe("applyConfigDefaults", () => {
 		};
 		const config = baseConfig({ signatureDb: explicit });
 		expect(applyConfigDefaults(config).signatureDb).toEqual(explicit);
+	});
+
+	test("defaults dashboardPasswordEnvPath when absent", () => {
+		const result = applyConfigDefaults(baseConfig());
+		expect(result.dashboardPasswordEnvPath).toBe("credentials/dashboard.env");
+	});
+
+	test("preserves an explicit dashboardPasswordEnvPath", () => {
+		const config = baseConfig({
+			dashboardPasswordEnvPath: "/custom/path/dashboard.env",
+		});
+		expect(applyConfigDefaults(config).dashboardPasswordEnvPath).toBe(
+			"/custom/path/dashboard.env",
+		);
 	});
 
 	test("leaves unrelated fields untouched", () => {
