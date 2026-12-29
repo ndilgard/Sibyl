@@ -234,6 +234,36 @@ export class AlertRecorder {
 	}
 }
 
+/** A kill_process/block_ip recommendation already verified against an incident's own evidence
+ * (triage.ts's extractRecommendedAction) — duplicated here rather than imported to avoid a
+ * circular import between triage.ts and this module. */
+export interface VerifiedRecommendedAction {
+	action: "kill_process" | "block_ip";
+	target: string;
+	rationale: string;
+}
+
+/** Builds the signed, one-time confirm link for a recommended response — same
+ * secret-on-dataDir + HMAC pattern as the whitelist-confirm link above, but signed over
+ * `id:action:target` (not just the id) so a since-changed recommendation can't be fired by a
+ * stale link. Returns null when there's no LAN IP to build a reachable link from, same as the
+ * whitelist link silently omitting itself in that case. */
+export function buildRespondConfirmUrl(
+	db: HistoryStore,
+	port: number,
+	incidentId: string,
+	action: VerifiedRecommendedAction,
+): string | null {
+	const ip = lanIp();
+	if (!ip) return null;
+	const secret = getOrCreateLinkSecret(db.dataDir);
+	const token = signAlertToken(
+		secret,
+		`${incidentId}:${action.action}:${action.target}`,
+	);
+	return `http://${ip}:${port}/api/respond-confirm?id=${incidentId}&token=${token}`;
+}
+
 /**
  * Builds the subject/text/html for the "Correlation Report" email — distinct from the
  * per-alert alarm emails above so it never reads as just another finding. The report body
@@ -243,12 +273,19 @@ export class AlertRecorder {
 export function buildIncidentReportEmail(
 	incident: Incident,
 	report: string,
+	respondConfirmUrl?: string | null,
 ): { subject: string; text: string; html: string } {
 	const subject = `HIDS Correlation Report: ${incident.alertIds.length} related alerts across ${incident.modules.join(" + ")}`;
 	const header = `Modules involved: ${incident.modules.join(", ")}\nWindow: ${incident.windowStart} to ${incident.windowEnd}\n\n`;
-	const text = header + report;
+	const respondLine = respondConfirmUrl
+		? `\n\nRecommended response — click to confirm and run it: ${respondConfirmUrl}`
+		: "";
+	const text = header + report + respondLine;
 	const headerHtml = `<p><strong>Modules involved:</strong> ${escapeHtml(incident.modules.join(", "))}<br><strong>Window:</strong> ${escapeHtml(incident.windowStart)} to ${escapeHtml(incident.windowEnd)}</p>`;
-	const html = `${headerHtml}<p>${escapeHtml(report).replace(/\n/g, "<br>")}</p>`;
+	const respondHtml = respondConfirmUrl
+		? `<p><strong>Recommended response:</strong> <a href="${respondConfirmUrl}">Review and confirm</a></p>`
+		: "";
+	const html = `${headerHtml}<p>${escapeHtml(report).replace(/\n/g, "<br>")}</p>${respondHtml}`;
 	return { subject, text, html };
 }
 
