@@ -97,11 +97,20 @@ shows the recommendation + outcome, now with its own confirm button alongside th
 can hit the identical `/api/respond-confirm` endpoint, same one-time/evidence-bound guarantees,
 just a second way to reach it).
 
-Privilege model, settled 2026-12-28: `hids.service` runs unprivileged (`nate`, no `User=`
-override) by design — the daemon parses attacker-influenced data and runs an LLM with tool
-access, so it stays as narrow as possible rather than running as root. Each privileged action
-instead gets its own single-purpose, input-revalidating wrapper script with a sudoers line
-scoped to that exact path:
+Privilege model, settled 2026-12-28: `hids.service` is meant to run unprivileged (`nate`) by
+design — the daemon parses attacker-influenced data and runs an LLM with tool access, so it
+stays as narrow as possible rather than running as root. (**Correction, same day:** both unit
+files were actually missing `User=nate` the whole time — with no override, a system-scope unit
+runs as root by default, so the daemon had really been running as full root since it was first
+deployed, not unprivileged as this section originally claimed. Found while restarting the
+dashboard for #11's password; fixed by adding `User=nate` to `systemd/hids.service` and
+`systemd/hids-dashboard.service`. Checked first that nothing silently breaks: the system journal
+is readable by `nate` without a group change — confirmed with a live read showing `sudo`-source
+entries — and `process.ts`'s `/proc/<pid>/exe` scan already has a deliberate `catch` for
+`EACCES` on other users' processes (skip, don't crash), so losing visibility into root-owned
+processes is the originally-intended trade-off, not a new gap.) Each privileged action instead
+gets its own single-purpose, input-revalidating wrapper script with a sudoers line scoped to
+that exact path:
 - `kill_process` tries a plain unprivileged `process.kill()` first (works outright against any
   process `nate` owns — covers a real class of cases: a compromised user-level cron job, a
   malicious npm postinstall script, a browser exploit payload). On `EPERM` it falls back to
