@@ -14,7 +14,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.22.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "nodemailer": "^11.2.0"
   },
   "devDependencies": {
