@@ -108,7 +108,22 @@ dashboard for #11's password; fixed by adding `User=nate` to `systemd/hids.servi
 is readable by `nate` without a group change — confirmed with a live read showing `sudo`-source
 entries — and `process.ts`'s `/proc/<pid>/exe` scan already has a deliberate `catch` for
 `EACCES` on other users' processes (skip, don't crash), so losing visibility into root-owned
-processes is the originally-intended trade-off, not a new gap.) Each privileged action instead
+processes is the originally-intended trade-off, not a new gap.)
+
+**Third correction, same day:** `User=nate` on a system-scope unit (`/etc/systemd/system/`)
+fixed the root problem but left two other things broken: README.md's install section had always
+documented these as user-scope (`~/.config/systemd/user`, `systemctl --user enable --now`), and
+`hids start`/`stop`/`restart` in `cli.ts` had always shelled out to `systemctl --user` — both
+predating this incident, neither ever matching deployed reality (system-scope, `sudo cp` to
+`/etc/systemd/system/`). Resolved by actually moving both units to true user-scope
+(`~/.config/systemd/user/`, no `User=` line — invalid/ignored there since a user-manager unit
+already runs as the session owner by construction), rewriting `systemd/deploy.sh` to install
+there with plain `cp`/`systemctl --user` (no `sudo` anywhere in normal operation). README needed
+no changes — it already described this correctly. `cli.ts`'s `systemctl --user` calls were also
+already correct; `hids restart` was only ever broken because the deployed units didn't match
+what it assumed.
+
+Each privileged action instead
 gets its own single-purpose, input-revalidating wrapper script with a sudoers line scoped to
 that exact path:
 - `kill_process` tries a plain unprivileged `process.kill()` first (works outright against any
