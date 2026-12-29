@@ -152,29 +152,39 @@ dashboard checkbox, test plan, migration of the dead Claude Code rule) in
 `~/.claude/plans/hids-whitelist-prefix-matching.md` — read that back before starting, don't
 re-derive.
 
-## 10. Additional response-action types — SCOPED
+## 10. Additional response-action types — DONE (pending two manual sudoers steps)
 
-Extends #7: auth and fim findings currently have no response action at all (only process/
-network findings produce a pid or IP to act on), and `kill_process` only ever kills one pid even
-when malware respawns under a new one. Three additions, each closing one of those:
+Extended #7: auth and fim findings previously had no response action at all (only process/
+network findings produced a pid or IP to act on), and `kill_process` only ever killed one pid
+even when malware respawns under a new one. Three additions, built 2026-12-28:
 
-1. **`block_ip` for auth findings** (not a new action type — extends an existing one). auth.ts's
-   alert detail only has the source IP buried in free-text journald output today, which
-   `collectIncidentTargets()` deliberately never scrapes from (that's the security boundary).
-   Fix: parse it deterministically in auth.ts itself, validated through `isValidIp()` before
-   storage, into a new structured `detail.sourceIp` field. No new script, no new sudoers line.
-2. **`quarantine_file`** — fim tamper findings. chmod 000 + move the file into a quarantine dir.
-   New `hids-quarantine-file.sh`, with a hardcoded refuse-list for paths the host can't lose
-   (`/usr/bin/bash`, `systemd`, etc. — same spirit as `hids-kill-pid.sh` refusing pid 1).
-3. **`kill_by_exe_path`** — kills every process currently running from a tampered/malicious
-   binary, not just one pid. New `hids-kill-by-path.sh`, scans `/proc/*/exe` itself rather than
-   trusting a pid list, always goes through the privileged script (no unprivileged fast path —
-   it needs to see other users' processes to find all matches).
+1. **`block_ip` for auth findings** (not a new action type — extends the existing one).
+   `extractSourceIp()` in auth.ts now parses the source IP deterministically out of sshd's own
+   "from <host> port <n>" log format at ingestion, validated through `isValidIp()` before
+   storage into a structured `detail.sourceIp` field; `collectIncidentTargets()` picks it up.
+   No new script, no new sudoers line — `hids-block-ip.sh` already handles any validated IP.
+2. **`quarantine_file`** — fim tamper findings (target = `detail.path`). New
+   `hids-quarantine-file.sh`: chmod 000 + move into a quarantine dir (`/var/lib/hids-quarantine`,
+   overridable via `HIDS_QUARANTINE_DIR` for tests), with a hardcoded refuse-list for paths the
+   host can't lose (`/usr/bin/bash`, `systemd`, etc. — same spirit as `hids-kill-pid.sh` refusing
+   pid 1).
+3. **`kill_by_exe_path`** — process findings where the binary itself is the concern (target =
+   `detail.exePath`). New `hids-kill-by-path.sh`, scans every process's own exe symlink (not a
+   trusted pid list) for a match and kills every one found, catching malware that respawns under
+   a new pid. Always goes through the privileged script (no unprivileged fast path — needs to
+   see other users' processes to find every match).
 
-**Scoped 2026-12-28.** Full design (exact extraction/validation logic, script contents, refuse-
-lists, test plan, build order) in `~/.claude/plans/hids-additional-response-actions.md` — read
-that back before starting, don't re-derive. Not started yet. Two new sudoers lines will be
-needed once built (quarantine-file, kill-by-path) — same one-time manual step pattern as #7.
+`collectIncidentTargets()`/`extractRecommendedAction()` in triage.ts, the report prompt, the
+dashboard's response-line rendering, and `executeRecommendedAction()`'s routing in server.ts all
+extended to cover both new action types, same evidence-matching security boundary as #7.
+Full design doc: `~/.claude/plans/hids-additional-response-actions.md`.
+
+**Still needed — two manual sudoers lines (same one-time step as #7's two scripts):**
+```
+nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-quarantine-file.sh
+nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-kill-by-path.sh
+```
+Add via `sudo EDITOR=nano visudo`, same as before. Verify with `sudo -n -l | grep -i hids`.
 
 ## Other ideas raised in passing (not yet scoped)
 
