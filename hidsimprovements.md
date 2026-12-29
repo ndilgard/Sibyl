@@ -91,17 +91,34 @@ the model's say-so alone. Stored on `IncidentRecord` (`recommendedAction`/`respo
 (`buildRespondConfirmUrl()`, signed over `id:action:target` so a since-changed recommendation
 can't be fired by a stale link), executed on confirm by `/api/respond-confirm` in server.ts
 (mirrors whitelist-confirm's GET/POST shape exactly) via `executeRecommendedAction()`. Dashboard
-shows the recommendation + outcome read-only on the incident card; confirmation is email-link-
-only, no dashboard button, per the original design.
+shows the recommendation + outcome, now with its own confirm button alongside the email link
+(2026-12-28 — Nate's explicit call to add the button on top of, not instead of, the email; GET
+`/api/incidents` computes a respondToken on the fly for pending recommendations so the dashboard
+can hit the identical `/api/respond-confirm` endpoint, same one-time/evidence-bound guarantees,
+just a second way to reach it).
 
-Privilege gap confirmed during the build: `hids.service` runs unprivileged (`nate`, no `User=`
-override). `kill_process` works today against processes `nate` owns; against a root-owned
-process it fails `EPERM`, surfaced plainly rather than silently. `block_ip` needs root outright —
-new `hids-block-ip.sh` (repo root) does the actual `iptables` call and re-validates its own
-argument independently of the caller, but **needs a one-time sudoers entry only Nate can add**
-(`visudo`): `nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-block-ip.sh`.
-Until that's added, `block_ip` confirmations fail with a clear "needs sudoers entry" message
-rather than a silent/confusing one — this is expected, not a bug, until the sudoers line exists.
+Privilege model, settled 2026-12-28: `hids.service` runs unprivileged (`nate`, no `User=`
+override) by design — the daemon parses attacker-influenced data and runs an LLM with tool
+access, so it stays as narrow as possible rather than running as root. Each privileged action
+instead gets its own single-purpose, input-revalidating wrapper script with a sudoers line
+scoped to that exact path:
+- `kill_process` tries a plain unprivileged `process.kill()` first (works outright against any
+  process `nate` owns — covers a real class of cases: a compromised user-level cron job, a
+  malicious npm postinstall script, a browser exploit payload). On `EPERM` it falls back to
+  `hids-kill-pid.sh` (repo root) — re-validates the pid itself, refuses pid 1 outright regardless
+  of what the caller claims matched the evidence, then `kill -9`.
+- `block_ip` always needs root — `hids-block-ip.sh` (repo root) re-validates the IP itself, then
+  runs `iptables`.
+
+**Both need a one-time sudoers entry only Nate can add** (`visudo`):
+```
+nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-block-ip.sh
+nate ALL=(root) NOPASSWD: /home/nate/Claude_Code/Projects/HIDS/hids-kill-pid.sh
+```
+Until those are added, a `block_ip` confirmation or an EPERM'd `kill_process` confirmation fails
+with a clear "needs a one-time sudoers entry" message rather than a silent/confusing one — this
+is expected, not a bug, until the sudoers lines exist. `kill_process` against a process `nate`
+already owns works today with no setup.
 
 ## 8. Scheduled hunt mode — SCOPED
 

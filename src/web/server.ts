@@ -126,6 +126,26 @@ function respondResultPage(message: string, ok: boolean): string {
  * — the same defense-in-depth posture as hids-block-ip.sh re-validating its own argument even
  * though this is the only caller. Returns the error text on failure rather than throwing, so the
  * route can record it verbatim as responseError. */
+/** Runs one of the repo-root privileged wrapper scripts (hids-block-ip.sh, hids-kill-pid.sh) via
+ * `sudo -n` (non-interactive — fails fast with "password is required" instead of hanging a web
+ * request if the sudoers entry isn't there yet, rather than a confusing timeout). Shared by both
+ * action types below so the "needs a one-time sudoers entry" message stays consistent. */
+function runPrivilegedScript(
+	scriptName: string,
+	arg: string,
+): { ok: true } | { ok: false; error: string } {
+	const scriptPath = join(import.meta.dir, "..", "..", scriptName);
+	const result = Bun.spawnSync(["sudo", "-n", scriptPath, arg]);
+	if (result.exitCode === 0) return { ok: true };
+	const stderr = new TextDecoder().decode(result.stderr).trim();
+	return {
+		ok: false,
+		error: stderr.includes("password is required")
+			? `needs a one-time sudoers entry — see ${scriptName}'s header comment`
+			: stderr || `${scriptName} exited ${result.exitCode}`,
+	};
+}
+
 export async function executeRecommendedAction(
 	action: NonNullable<IncidentRecord["recommendedAction"]>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
@@ -138,15 +158,16 @@ export async function executeRecommendedAction(
 			return { ok: false, error: `pid ${pid} is no longer running` };
 		}
 		try {
+			// Fast, no-sudo path first: works outright for any process nate owns, which covers a
+			// lot of real cases (a compromised user-level cron job, a malicious npm postinstall
+			// script, a browser exploit payload). Only fall back to the privileged script below
+			// when the kernel itself says no.
 			process.kill(pid, "SIGKILL");
 			return { ok: true };
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException).code;
 			if (code === "EPERM") {
-				return {
-					ok: false,
-					error: `permission denied killing pid ${pid} — HIDS runs unprivileged and doesn't own this process`,
-				};
+				return runPrivilegedScript("hids-kill-pid.sh", String(pid));
 			}
 			if (code === "ESRCH") {
 				return {
@@ -165,16 +186,7 @@ export async function executeRecommendedAction(
 	if (!isValidIp(action.target)) {
 		return { ok: false, error: `not a valid ip: ${action.target}` };
 	}
-	const scriptPath = join(import.meta.dir, "..", "..", "hids-block-ip.sh");
-	const result = Bun.spawnSync(["sudo", "-n", scriptPath, action.target]);
-	if (result.exitCode === 0) return { ok: true };
-	const stderr = new TextDecoder().decode(result.stderr).trim();
-	return {
-		ok: false,
-		error: stderr.includes("password is required")
-			? "block_ip needs a one-time sudoers entry — see hids-block-ip.sh's header comment"
-			: stderr || `hids-block-ip.sh exited ${result.exitCode}`,
-	};
+	return runPrivilegedScript("hids-block-ip.sh", action.target);
 }
 
 function errorPage(status: number, message: string): Response {
