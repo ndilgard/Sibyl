@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HidsConfig } from "../config.ts";
+import { isValidIp } from "../modules/network.ts";
 import {
 	type Alert,
 	getAlertById,
@@ -9,7 +10,12 @@ import {
 	type HistoryStore,
 	type ScanStatus,
 } from "../state/history-db.ts";
-import { getIncidents, updateIncident } from "../state/incident-store.ts";
+import {
+	getIncidentById,
+	getIncidents,
+	type IncidentRecord,
+	updateIncident,
+} from "../state/incident-store.ts";
 import {
 	addWhitelistRule,
 	defaultWhitelistField,
@@ -70,6 +76,101 @@ function whitelistSuccessPage(rule: {
 <p>${escapeHtml(rule.module)} — ${escapeHtml(rule.field)} = ${escapeHtml(rule.value)}</p>
 <p><a href="/">Back to dashboard</a></p>
 </body></html>`;
+}
+
+function respondConfirmPage(
+	incident: IncidentRecord,
+	id: string,
+	token: string,
+): string {
+	const action = incident.recommendedAction!;
+	const label =
+		action.action === "kill_process"
+			? `Kill process ${action.target}`
+			: `Block ${action.target} at the firewall`;
+	return `<!doctype html>
+<html><head><meta charset="utf-8"><title>Confirm response — HIDS</title>
+<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#222}
+.detail{background:#f4f4f4;padding:12px;border-radius:4px;font-size:0.9em}
+button{margin-top:16px;padding:8px 16px;font-size:1em}</style>
+</head><body>
+<h2>Confirm recommended response?</h2>
+<p><strong>${escapeHtml(label)}</strong></p>
+<p class="detail">${escapeHtml(action.rationale)}</p>
+<p>This will actually run on the host the moment you click confirm. It cannot be undone from here.</p>
+<form method="POST" action="/api/respond-confirm">
+<input type="hidden" name="id" value="${escapeHtml(id)}">
+<input type="hidden" name="token" value="${escapeHtml(token)}">
+<button type="submit">Confirm and run it</button>
+</form>
+</body></html>`;
+}
+
+function respondResultPage(message: string, ok: boolean): string {
+	return `<!doctype html>
+<html><head><meta charset="utf-8"><title>${ok ? "Done" : "Failed"} — HIDS</title>
+<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;color:#222}</style>
+</head><body>
+<h2>${ok ? "Done" : "Failed"}</h2>
+<p>${escapeHtml(message)}</p>
+<p><a href="/">Back to dashboard</a></p>
+</body></html>`;
+}
+
+/** Re-validates everything (the stored recommendation still matches what the link was signed
+ * for, isValidIp again for block_ip) rather than trusting what's already in the incident record
+ * — the same defense-in-depth posture as hids-block-ip.sh re-validating its own argument even
+ * though this is the only caller. Returns the error text on failure rather than throwing, so the
+ * route can record it verbatim as responseError. */
+export async function executeRecommendedAction(
+	action: NonNullable<IncidentRecord["recommendedAction"]>,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+	if (action.action === "kill_process") {
+		if (!/^\d+$/.test(action.target)) {
+			return { ok: false, error: `not a valid pid: ${action.target}` };
+		}
+		const pid = Number(action.target);
+		if (!existsSync(`/proc/${pid}`)) {
+			return { ok: false, error: `pid ${pid} is no longer running` };
+		}
+		try {
+			process.kill(pid, "SIGKILL");
+			return { ok: true };
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "EPERM") {
+				return {
+					ok: false,
+					error: `permission denied killing pid ${pid} — HIDS runs unprivileged and doesn't own this process`,
+				};
+			}
+			if (code === "ESRCH") {
+				return {
+					ok: false,
+					error: `pid ${pid} exited before it could be killed`,
+				};
+			}
+			return {
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	// block_ip
+	if (!isValidIp(action.target)) {
+		return { ok: false, error: `not a valid ip: ${action.target}` };
+	}
+	const scriptPath = join(import.meta.dir, "..", "..", "hids-block-ip.sh");
+	const result = Bun.spawnSync(["sudo", "-n", scriptPath, action.target]);
+	if (result.exitCode === 0) return { ok: true };
+	const stderr = new TextDecoder().decode(result.stderr).trim();
+	return {
+		ok: false,
+		error: stderr.includes("password is required")
+			? "block_ip needs a one-time sudoers entry — see hids-block-ip.sh's header comment"
+			: stderr || `hids-block-ip.sh exited ${result.exitCode}`,
+	};
 }
 
 function errorPage(status: number, message: string): Response {
@@ -314,6 +415,86 @@ export function startDashboard(db: HistoryStore, config: HidsConfig) {
 					note,
 				});
 				return new Response(whitelistSuccessPage(rule), {
+					headers: { "content-type": "text/html" },
+				});
+			}
+
+			if (url.pathname === "/api/respond-confirm" && req.method === "GET") {
+				const id = url.searchParams.get("id");
+				const token = url.searchParams.get("token");
+				if (!id || !token) return errorPage(400, "Missing id or token.");
+				const incident = getIncidentById(db, id);
+				const action = incident?.recommendedAction;
+				if (!incident || !action) return errorPage(404, "Incident not found.");
+				if (incident.responseStatus !== "pending") {
+					return errorPage(
+						403,
+						"This link has already been used or is no longer current.",
+					);
+				}
+				const secret = getOrCreateLinkSecret(db.dataDir);
+				if (
+					!verifyAlertToken(
+						secret,
+						`${id}:${action.action}:${action.target}`,
+						token,
+					)
+				) {
+					return errorPage(403, "Invalid or expired link.");
+				}
+				return new Response(respondConfirmPage(incident, id, token), {
+					headers: { "content-type": "text/html" },
+				});
+			}
+
+			if (url.pathname === "/api/respond-confirm" && req.method === "POST") {
+				const form = await req.formData();
+				const id = form.get("id")?.toString();
+				const token = form.get("token")?.toString();
+				if (!id || !token) return errorPage(400, "Missing required fields.");
+				const incident = getIncidentById(db, id);
+				const action = incident?.recommendedAction;
+				if (!incident || !action) return errorPage(404, "Incident not found.");
+				if (incident.responseStatus !== "pending") {
+					return errorPage(
+						403,
+						"This link has already been used or is no longer current.",
+					);
+				}
+				const secret = getOrCreateLinkSecret(db.dataDir);
+				if (
+					!verifyAlertToken(
+						secret,
+						`${id}:${action.action}:${action.target}`,
+						token,
+					)
+				) {
+					return errorPage(403, "Invalid or expired link.");
+				}
+
+				updateIncident(db, id, { responseStatus: "confirmed" });
+				const result = await executeRecommendedAction(action);
+				if (result.ok) {
+					updateIncident(db, id, {
+						responseStatus: "executed",
+						respondedAt: new Date().toISOString(),
+					});
+					return new Response(
+						respondResultPage(
+							action.action === "kill_process"
+								? `Killed process ${action.target}.`
+								: `Blocked ${action.target} at the firewall.`,
+							true,
+						),
+						{ headers: { "content-type": "text/html" } },
+					);
+				}
+				updateIncident(db, id, {
+					responseStatus: "failed",
+					responseError: result.error,
+					respondedAt: new Date().toISOString(),
+				});
+				return new Response(respondResultPage(result.error, false), {
 					headers: { "content-type": "text/html" },
 				});
 			}
