@@ -118,20 +118,108 @@ export interface PackageLookup {
 	wasRecentlyUpgraded(pkg: string, graceDays: number): boolean;
 }
 
-/** The real, system-calling implementation — shells out to `dpkg` and reads
- * `/var/log/apt/history.log`, matching this codebase's existing convention of shelling out to
- * system tools for facts it doesn't want to reimplement (network.ts's `ss`, auth.ts's
- * `journalctl`, triage.ts's `whois`). Kept separate from callers so tests can inject a fake
- * instead of touching the real filesystem/binaries. */
+/** pacman wins when both exist: Arch systems can have dpkg installed as a build tool, but its
+ * package database is empty there. */
+export function detectPackageManager(
+	isInstalled: (cmd: string) => boolean = (cmd) => Bun.which(cmd) !== null,
+): "pacman" | "dpkg" {
+	return isInstalled("pacman") ? "pacman" : "dpkg";
+}
+
+/** Reads "Install Date" from `pacman -Qi`. pacman resets it on every upgrade, so it answers "when
+ * was this package last updated" without parsing pacman's log. Throws if missing or unparseable. */
+export function parsePacmanInstallDate(output: string): Date {
+	const raw = output.match(/^Install Date\s*:\s*(.+)$/m)?.[1];
+	const date = new Date(raw ?? "");
+	if (Number.isNaN(date.getTime())) {
+		throw new Error(`Unreadable pacman install date: ${raw ?? "missing"}`);
+	}
+	return date;
+}
+
+export function wasInstalledWithin(
+	installedAt: Date,
+	graceDays: number,
+	now: number = Date.now(),
+): boolean {
+	const age = now - installedAt.getTime();
+	return age >= 0 && age <= graceDays * MS_PER_DAY;
+}
+
+/** LC_ALL=C keeps field names and dates in the one format parsePacmanInstallDate understands. */
+function runPacman(args: string[]) {
+	return Bun.spawnSync(["pacman", ...args], {
+		timeout: 10_000,
+		env: { ...process.env, LC_ALL: "C" },
+	});
+}
+
+const pacmanLookup: PackageLookup = {
+	ownerOf(path) {
+		if (!isPlausiblePath(path)) return null;
+		const result = runPacman(["-Qqo", "--", path]);
+		if (result.exitCode !== 0) return null;
+		return result.stdout.toString().trim().split("\n")[0] || null;
+	},
+	wasRecentlyUpgraded(pkg, graceDays) {
+		const result = runPacman(["-Qi", "--", pkg]);
+		if (result.exitCode !== 0) {
+			throw new Error(`pacman -Qi failed for ${pkg}`);
+		}
+		return wasInstalledWithin(
+			parsePacmanInstallDate(result.stdout.toString()),
+			graceDays,
+		);
+	},
+};
+
+const dpkgLookup: PackageLookup = {
+	ownerOf(path) {
+		if (!isPlausiblePath(path)) return null;
+		const { owned, rawOutput } = queryDpkgOwner(path);
+		return owned ? parseOwningPackage(rawOutput) : null;
+	},
+	wasRecentlyUpgraded(pkg, graceDays) {
+		return wasPackageRecentlyUpgraded(pkg, graceDays);
+	},
+};
+
+/** The real, system-calling implementation. Kept separate from callers so tests can inject a fake
+ * instead of touching the real package manager. */
 export function createPackageLookup(): PackageLookup {
-	return {
-		ownerOf(path) {
-			if (!isPlausiblePath(path)) return null;
-			const { owned, rawOutput } = queryDpkgOwner(path);
-			return owned ? parseOwningPackage(rawOutput) : null;
-		},
-		wasRecentlyUpgraded(pkg, graceDays) {
-			return wasPackageRecentlyUpgraded(pkg, graceDays);
-		},
-	};
+	return detectPackageManager() === "pacman" ? pacmanLookup : dpkgLookup;
+}
+
+export interface PackageUpgradeCheck {
+	/** True when the path is package-owned AND that package was updated within the grace window —
+	 * the only case that downgrades a finding. */
+	explained: boolean;
+	/** The owning package, if any — set even when it wasn't recently updated, for visibility. */
+	package: string | null;
+}
+
+/**
+ * Explains the routine "process still holds an open fd to a binary a package update just replaced"
+ * shape. Deliberately a simple recency check, not precise correlation between the update and the
+ * process's own `/proc/<pid>/exe` mtime — mtimes get smudged by hardlinks, atomic renames and clock
+ * skew.
+ *
+ * Fail-safe by construction: unowned, not recently updated, and any lookup error all return
+ * `explained: false`. A lookup failure is never treated as evidence of benignity.
+ */
+export function checkPackageUpgradeExplanation(
+	path: string,
+	graceDays: number,
+	lookup: PackageLookup,
+): PackageUpgradeCheck {
+	try {
+		const pkg = lookup.ownerOf(path);
+		if (!pkg) return { explained: false, package: null };
+		return {
+			explained: lookup.wasRecentlyUpgraded(pkg, graceDays),
+			package: pkg,
+		};
+	} catch {
+		return { explained: false, package: null };
+	}
 }

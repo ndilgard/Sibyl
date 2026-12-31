@@ -1,7 +1,9 @@
 import { upsertScanStatus } from "../state/history-db.ts";
 import { readJson, writeJsonAtomic } from "../state/json-store.ts";
+import { createPackageLookup } from "../state/package-ownership.ts";
 import { noopSignatureDbStore } from "../state/signature-db-store.ts";
 import {
+	buildDeletedBinaryFinding,
 	buildSuspiciousFinding,
 	checkSuspiciousExePath,
 	hashSuspiciousBinary,
@@ -205,6 +207,7 @@ export function parseConnectedUdp(output: string): OutboundConn[] {
 export function createNetworkModule(ctx: ModuleContext): Module {
 	const { config, db, recorder } = ctx;
 	const signatureDb = ctx.signatureDb ?? noopSignatureDbStore();
+	const packageLookup = ctx.packageLookup ?? createPackageLookup();
 	const baselinePath = `${config.dataDir}/baseline-network.json`;
 	const outboundFirstSeenPath = `${config.dataDir}/outbound-first-seen.json`;
 	let timer: ReturnType<typeof setInterval> | null = null;
@@ -258,17 +261,25 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 				currentSuspiciousKeys.add(key);
 				if (!alertedSuspiciousKeys.has(key)) {
 					const sha256 = hashSuspiciousBinary(pid, suspicious);
-					const finding = buildSuspiciousFinding({
+					const base = {
 						summaryBase: `Suspicious process (${suspicious.reason}) made an outbound connection: ${exePath} -> ${conn.peerAddress} (${conn.proto})`,
 						detail: { ...conn, exePath },
 						sha256,
 						match: sha256 ? signatureDb.lookup(sha256) : null,
-					});
-					recorder.record({
-						module: "network",
-						severity: "critical",
-						...finding,
-					});
+					};
+					const finding =
+						suspicious.reason === "deleted" && suspicious.resolvedExePath
+							? buildDeletedBinaryFinding({
+									...base,
+									exePath: suspicious.resolvedExePath,
+									graceDays: config.process.packageUpgradeGraceDays,
+									lookup: packageLookup,
+								})
+							: {
+									severity: "critical" as const,
+									...buildSuspiciousFinding(base),
+								};
+					recorder.record({ module: "network", ...finding });
 				}
 				continue;
 			}
