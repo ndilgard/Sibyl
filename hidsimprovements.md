@@ -164,10 +164,11 @@ stopped working and 5 different version bumps (`2.1.241/310/311/312/316`) each r
 same alert this session. Firefox and p11-kit hit a related but distinct issue (needing a *new*
 rule after an update, not a *structurally broken* one) and don't need this fix.
 
-**Scoped 2026-11-01, not started.** Full design (prefix vs. glob decision, exact code change,
-dashboard checkbox, test plan, migration of the dead Claude Code rule) in
-`~/.claude/plans/hids-whitelist-prefix-matching.md` — read that back before starting, don't
-re-derive.
+**Scoped 2026-11-01, not started. Deprioritized 2026-12-31:** the Claude Code case has produced no
+critical alerts since August (per-pid dedup fixed it), only warnings. A prefix rule would also
+whitelist anything dropped into the user-writable `~/.local/share/claude/versions/`. The original
+plan file (`~/.claude/plans/hids-whitelist-prefix-matching.md`) no longer exists; the decision it
+recorded was prefix matching, not glob. Re-plan before starting.
 
 ## 10. Additional response-action types — DONE
 
@@ -245,6 +246,33 @@ in #7 above) — fixed in the same pass, confirmed via `ps` showing `nate` inste
 **Done, live, and confirmed working end-to-end 2026-12-28:** Nate ran `hids
 set-dashboard-password` (username + password), restarted `hids-dashboard.service`, and logged in
 successfully through a real browser.
+
+## 12. Recognize pacman updates in the deleted-binary check — BUILT 2026-12-31
+
+The package-upgrade pre-filter only knew `dpkg`/`apt`, so on Arch it always failed safe to
+`critical`. "Running from a deleted binary" was 348 of 408 unsuppressed criticals between
+2026-11-01 and 2026-12-31. Now uses `pacman -Qqo` for ownership and `pacman -Qi`'s Install Date for
+recency, and covers network findings as well as process ones. Also fixed: a malware signature match
+could previously be downgraded to `warning` by a recent package update; it now always stays
+`critical`.
+
+## 13. Support the major Linux distro families — PROPOSED
+
+Nate's idea, 2026-12-31: Sibyl should work on Debian/Ubuntu (`apt`/`dpkg`), Arch (`pacman`) and
+Fedora/RHEL (`yum`/`dnf`, both on top of `rpm`), not just the machine it was built on. Not yet
+scoped. Known gaps:
+
+- **Package lookups:** `package-ownership.ts` covers `dpkg` and `pacman` but not `rpm` (needs
+  `rpm -qf` for ownership and the package's install time for recency). `triage.ts` keeps its own
+  separate list of ownership queries, which already includes `rpm`; merge the two.
+- **Default allowlist:** `deletedBinaryAllowlist` in `config.ts` hardcodes Arch paths. Other distros
+  put some of the same helpers elsewhere (e.g. `/usr/libexec`). Item #12 may make most of it
+  unnecessary.
+- **Firewall:** `hids-block-ip.sh` calls `iptables` directly; check how that interacts with
+  `firewalld` and `nftables`.
+- **External tools:** `ss`, `whois`, `journalctl` and `systemctl` are assumed present. Check at
+  startup and name whatever is missing.
+- **Testing:** CI only runs on Ubuntu. Add Arch and Fedora containers so support is proven.
 
 ## Other ideas raised in passing (not yet scoped)
 

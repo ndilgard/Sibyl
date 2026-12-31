@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
+import type { Severity } from "../state/history-db.ts";
+import {
+	checkPackageUpgradeExplanation,
+	type PackageLookup,
+} from "../state/package-ownership.ts";
 import type { SignatureEntry } from "../state/signature-db-store.ts";
 
 export interface SuspiciousCheck {
@@ -99,6 +104,39 @@ export function buildSuspiciousFinding(input: {
 		detail: Object.assign({}, baseDetail, {
 			sha256,
 			malwareBazaarMatch: match,
+		}),
+	};
+}
+
+/** Finding for a process running from a deleted binary. Downgraded to warning (still recorded and
+ * triaged, never dropped) only when a recent package update explains it. A malware signature match
+ * always stays critical, whatever the package manager says. */
+export function buildDeletedBinaryFinding(input: {
+	summaryBase: string;
+	detail: object;
+	exePath: string;
+	sha256: string | null;
+	match: SignatureEntry | null;
+	graceDays: number;
+	lookup: PackageLookup;
+}): { severity: Severity; summary: string; detail: unknown } {
+	const { summaryBase, detail, exePath, sha256, match, graceDays, lookup } =
+		input;
+	const packageUpgrade = checkPackageUpgradeExplanation(
+		exePath,
+		graceDays,
+		lookup,
+	);
+	const downgrade = packageUpgrade.explained && !match;
+	return {
+		severity: downgrade ? "warning" : "critical",
+		...buildSuspiciousFinding({
+			summaryBase: downgrade
+				? `${summaryBase} — likely explained by a recent update of the ${packageUpgrade.package} package`
+				: summaryBase,
+			detail: { ...detail, packageUpgrade },
+			sha256,
+			match,
 		}),
 	};
 }

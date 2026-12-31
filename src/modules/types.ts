@@ -12,9 +12,9 @@ export interface ModuleContext {
 	 * call sites fall back to noopSignatureDbStore() when absent. Always provided in daemon.ts/cli.ts. */
 	signatureDb?: SignatureDbStore;
 	/** Optional so hand-built ModuleContext objects in existing tests don't all need updating —
-	 * process.ts falls back to createPackageLookup() (the real dpkg/apt-log implementation) when
-	 * absent. Always provided in daemon.ts/cli.ts; tests should inject a fake instead of leaving
-	 * this absent, since the real fallback shells out to dpkg and reads /var/log/apt/history.log. */
+	 * process.ts and network.ts fall back to createPackageLookup() when absent. Always provided in
+	 * daemon.ts/cli.ts; tests should inject a fake instead of leaving this absent, since the real
+	 * fallback shells out to the system package manager. */
 	packageLookup?: PackageLookup;
 }
 

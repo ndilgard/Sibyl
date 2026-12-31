@@ -3,8 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	checkPackageUpgradeExplanation,
+	detectPackageManager,
 	isPlausiblePath,
 	parseOwningPackage,
+	parsePacmanInstallDate,
+	wasInstalledWithin,
 	wasPackageRecentlyUpgraded,
 } from "./package-ownership.ts";
 
@@ -135,5 +139,71 @@ describe("wasPackageRecentlyUpgraded", () => {
 		expect(() =>
 			wasPackageRecentlyUpgraded("coreutils", 10, join(dir, "missing.log")),
 		).toThrow();
+	});
+});
+
+describe("detectPackageManager", () => {
+	test("picks pacman when it is installed", () => {
+		expect(detectPackageManager((cmd) => cmd === "pacman")).toBe("pacman");
+	});
+
+	test("falls back to dpkg otherwise", () => {
+		expect(detectPackageManager(() => false)).toBe("dpkg");
+	});
+});
+
+describe("parsePacmanInstallDate", () => {
+	test("reads Install Date, not Build Date", () => {
+		const output = [
+			"Name            : bash",
+			"Build Date      : Tue Sep 15 15:47:19 2026",
+			"Install Date    : Sun Sep 27 00:12:20 2026",
+		].join("\n");
+		expect(parsePacmanInstallDate(output)).toEqual(
+			new Date(2026, 8, 27, 0, 12, 20),
+		);
+	});
+
+	test("throws when the field is missing (inconclusive, not 'not recent')", () => {
+		expect(() => parsePacmanInstallDate("Name : bash")).toThrow();
+	});
+
+	test("throws when the date is unparseable", () => {
+		expect(() => parsePacmanInstallDate("Install Date : ???")).toThrow();
+	});
+});
+
+describe("wasInstalledWithin", () => {
+	const now = new Date(2026, 11, 31).getTime();
+
+	test("true inside the window, false outside it", () => {
+		expect(wasInstalledWithin(new Date(2026, 11, 29), 10, now)).toBe(true);
+		expect(wasInstalledWithin(new Date(2026, 11, 1), 10, now)).toBe(false);
+	});
+
+	test("false for a date in the future", () => {
+		expect(wasInstalledWithin(new Date(2027, 0, 5), 10, now)).toBe(false);
+	});
+});
+
+describe("checkPackageUpgradeExplanation", () => {
+	test("explained only when owned and recently upgraded", () => {
+		const lookup = { ownerOf: () => "bun", wasRecentlyUpgraded: () => true };
+		expect(checkPackageUpgradeExplanation("/opt/x/bun", 10, lookup)).toEqual({
+			explained: true,
+			package: "bun",
+		});
+	});
+
+	test("a throwing lookup is never an explanation", () => {
+		const lookup = {
+			ownerOf: () => "bun",
+			wasRecentlyUpgraded: () => {
+				throw new Error("pacman failed");
+			},
+		};
+		expect(
+			checkPackageUpgradeExplanation("/opt/x/bun", 10, lookup).explained,
+		).toBe(false);
 	});
 });

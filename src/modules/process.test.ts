@@ -6,6 +6,11 @@ import { AlertRecorder } from "../alert/policy.ts";
 import type { HidsConfig } from "../config.ts";
 import { getAlerts, openHistoryDb } from "../state/history-db.ts";
 import type { PackageLookup } from "../state/package-ownership.ts";
+import {
+	noopSignatureDbStore,
+	type SignatureEntry,
+} from "../state/signature-db-store.ts";
+import { createNetworkModule } from "./network.ts";
 import { createProcessModule } from "./process.ts";
 import type { ModuleContext } from "./types.ts";
 
@@ -135,8 +140,33 @@ describe("process scanNow: deleted-binary package-upgrade pre-filter", () => {
 			);
 			expect(alert.severity).toBe("warning");
 			expect(alert.summary).toContain(
-				"likely explained by a recent apt upgrade of coreutils",
+				"likely explained by a recent update of the coreutils package",
 			);
+		} finally {
+			child.kill();
+		}
+	});
+
+	test("recently upgraded but matches a malware signature -> stays critical", async () => {
+		const { child, copyPath } = spawnWithDeletedBinary();
+		ctx.packageLookup = fakePackageLookup({
+			ownerOf: (path) => (path === copyPath ? "coreutils" : null),
+			wasRecentlyUpgraded: () => true,
+		});
+		ctx.signatureDb = {
+			...noopSignatureDbStore(),
+			lookup: (sha256) =>
+				({ sha256, signature: "TestMalware" }) as SignatureEntry,
+		};
+		try {
+			await createProcessModule(ctx).scanNow();
+			const alert = alertForPath(
+				getAlerts(ctx.db, { module: "process" }),
+				copyPath,
+			);
+			expect(alert.severity).toBe("critical");
+			expect(alert.summary).toContain("MATCHES KNOWN MALWARE");
+			expect(alert.summary).not.toContain("likely explained by");
 		} finally {
 			child.kill();
 		}
@@ -223,4 +253,59 @@ describe("process scanNow: deleted-binary package-upgrade pre-filter", () => {
 			child.kill();
 		}
 	});
+});
+
+describe("network scanNow: deleted-binary package-upgrade pre-filter", () => {
+	/** A real process with a live TCP connection whose binary has been unlinked. */
+	async function scanConnectedDeletedBinary(lookup: Partial<PackageLookup>) {
+		const server = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: { data() {} },
+		});
+		const copyPath = join(binDir, "bun-copy");
+		copyFileSync(process.execPath, copyPath);
+		const child = Bun.spawn(
+			[
+				copyPath,
+				"-e",
+				`await Bun.connect({hostname:"127.0.0.1",port:${server.port},socket:{data(){}}}); console.log("up"); await Bun.sleep(20000)`,
+			],
+			{ stdout: "pipe" },
+		);
+		try {
+			await child.stdout.getReader().read();
+			unlinkSync(copyPath);
+			ctx.packageLookup = fakePackageLookup({
+				ownerOf: (path) => (path === copyPath ? "bun" : null),
+				...lookup,
+			});
+			await createNetworkModule(ctx).scanNow();
+			const alert = getAlerts(ctx.db, { module: "network" }).find((a) =>
+				a.summary.includes(copyPath),
+			);
+			if (!alert) throw new Error("no network alert for the test process");
+			return alert;
+		} finally {
+			child.kill();
+			server.stop(true);
+		}
+	}
+
+	test("recently upgraded package -> warning", async () => {
+		const alert = await scanConnectedDeletedBinary({
+			wasRecentlyUpgraded: () => true,
+		});
+		expect(alert.severity).toBe("warning");
+		expect(alert.summary).toContain("recent update of the bun package");
+	}, 20000);
+
+	test("lookup failure -> stays critical", async () => {
+		const alert = await scanConnectedDeletedBinary({
+			ownerOf: () => {
+				throw new Error("pacman failed");
+			},
+		});
+		expect(alert.severity).toBe("critical");
+	}, 20000);
 });
