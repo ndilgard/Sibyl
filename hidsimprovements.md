@@ -276,8 +276,8 @@ scoped. Known gaps:
 
 ## 14. Alerts that explain themselves — BUILT 2027-01-01
 
-Prompted by two "python is connecting to AWS" alerts that turned out to be Nate's own hourly ticket
-job calling Bright Data. The alerts didn't say what started Python, and the single-alert review and
+Prompted by two "python is connecting to AWS" alerts that turned out to be a
+scheduled job calling a web API. The alerts didn't say what started Python, and the single-alert review and
 the correlation report disagreed. Of 1,083 reviews since 2026-12-01, 715 had failed: 412 from an
 empty API balance that nobody was told about, and about 280 from cut-off replies.
 
