@@ -1,8 +1,9 @@
-import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { readdirSync, readlinkSync } from "node:fs";
 import { upsertScanStatus } from "../state/history-db.ts";
 import { readJson, writeJsonAtomic } from "../state/json-store.ts";
 import { createPackageLookup } from "../state/package-ownership.ts";
 import { noopSignatureDbStore } from "../state/signature-db-store.ts";
+import { captureLaunchContext } from "./launch-context.ts";
 import {
 	buildDeletedBinaryFinding,
 	buildSuspiciousFinding,
@@ -15,7 +16,11 @@ interface ProcInfo {
 	pid: string;
 	exePath: string | null;
 	deleted: boolean;
-	cmdline: string;
+}
+
+/** `launch` replaces the raw command line this used to store, which could contain passwords. */
+function withLaunch(proc: ProcInfo) {
+	return { ...proc, launch: captureLaunchContext(Number(proc.pid)) };
 }
 
 function readProcs(): ProcInfo[] {
@@ -32,15 +37,7 @@ function readProcs(): ProcInfo[] {
 			// EACCES (other user's process) or ENOENT (already exited) — can't assess, skip path checks
 			continue;
 		}
-		let cmdline = "";
-		try {
-			cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf-8")
-				.replaceAll("\0", " ")
-				.trim();
-		} catch {
-			// process exited between listing and reading — fine, cmdline is just informational
-		}
-		procs.push({ pid, exePath, deleted, cmdline });
+		procs.push({ pid, exePath, deleted });
 	}
 	return procs;
 }
@@ -89,7 +86,7 @@ export function createProcessModule(ctx: ModuleContext): Module {
 						module: "process",
 						...buildDeletedBinaryFinding({
 							summaryBase: `Process running from a deleted binary: ${proc.exePath} (pid ${proc.pid})`,
-							detail: proc,
+							detail: withLaunch(proc),
 							exePath: proc.exePath,
 							sha256,
 							match: sha256 ? signatureDb.lookup(sha256) : null,
@@ -107,7 +104,7 @@ export function createProcessModule(ctx: ModuleContext): Module {
 					const sha256 = hashSuspiciousBinary(proc.pid, check);
 					const finding = buildSuspiciousFinding({
 						summaryBase: `Process launched from suspicious path: ${proc.exePath} (pid ${proc.pid})`,
-						detail: proc,
+						detail: withLaunch(proc),
 						sha256,
 						match: sha256 ? signatureDb.lookup(sha256) : null,
 					});

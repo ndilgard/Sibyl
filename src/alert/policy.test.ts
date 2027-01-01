@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Incident } from "../state/correlate.ts";
 import {
+	type Alert,
 	getAlerts,
 	type HistoryStore,
 	openHistoryDb,
@@ -378,5 +379,69 @@ describe("buildIncidentReportEmail", () => {
 		);
 		expect(html).not.toContain("<script>alert(1)</script>");
 		expect(html).toContain("&lt;script&gt;");
+	});
+});
+
+describe("plain summary comes first", () => {
+	const detail = {
+		exePath: "/usr/bin/python3",
+		peerAddress: "203.0.113.5:443",
+		packageUpgrade: { explained: false, package: "python" },
+		launch: {
+			command: "python3 <b>job</b>",
+			startedBy: ["bash", "claude -p tickets"],
+			service: "cronie.service",
+		},
+	};
+	const report =
+		"VERDICT: benign\nSUMMARY\nYour ticket job ran it.\n\nTIMELINE\nx\n\nEVIDENCE PER MODULE\ny\n\nNARRATIVE\nz";
+	const alert = (overrides: Partial<Alert> = {}): Alert => ({
+		id: "a",
+		ts: "2027-01-01T00:00:00.000Z",
+		module: "network",
+		severity: "warning",
+		summary: "s",
+		detail,
+		emailed: false,
+		...overrides,
+	});
+	const build = (alerts: Alert[], text = report) =>
+		buildIncidentReportEmail(fakeIncident(), text, null, alerts);
+
+	test("alert email opens with what ran, what started it and who it contacted", async () => {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		recorder.record(finding({ severity: "critical", detail }));
+		await Bun.sleep(20);
+		const { body, html } = sent[0]!;
+		const plain = body.slice(0, body.indexOf("Technical details"));
+		expect(plain).toContain("Needs a look: test finding");
+		expect(plain).toContain("What ran: python3 <b>job</b>");
+		expect(plain).toContain("Started by: bash ← claude -p tickets");
+		expect(plain).toContain("Ran under: cronie.service");
+		expect(plain).toContain("Contacted: 203.0.113.5:443");
+		expect(body).not.toContain("[object Object]");
+		expect(html).not.toContain("<b>job</b>");
+	});
+
+	test("repeated facts from related alerts are listed once", () => {
+		const { text } = build([alert(), alert({ id: "b" })]);
+		expect(text.split("What ran:")).toHaveLength(2);
+		expect(text.split("Your ticket job ran it.")).toHaveLength(2);
+	});
+
+	test("only a clear benign verdict reads as harmless", () => {
+		expect(build([alert()]).subject).toContain("Probably harmless");
+		const noVerdict = report.replace("VERDICT: benign\n", "");
+		expect(build([alert()], noVerdict).subject).toContain("Needs a look");
+	});
+
+	test("critical and login alerts always need a look, whatever the AI says", () => {
+		for (const a of [
+			alert({ severity: "critical" }),
+			alert({ module: "auth" }),
+		]) {
+			expect(build([a]).subject).toContain("Needs a look");
+		}
 	});
 });

@@ -2,6 +2,7 @@ import { upsertScanStatus } from "../state/history-db.ts";
 import { readJson, writeJsonAtomic } from "../state/json-store.ts";
 import { createPackageLookup } from "../state/package-ownership.ts";
 import { noopSignatureDbStore } from "../state/signature-db-store.ts";
+import { captureLaunchContext } from "./launch-context.ts";
 import {
 	buildDeletedBinaryFinding,
 	buildSuspiciousFinding,
@@ -263,7 +264,7 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 					const sha256 = hashSuspiciousBinary(pid, suspicious);
 					const base = {
 						summaryBase: `Suspicious process (${suspicious.reason}) made an outbound connection: ${exePath} -> ${conn.peerAddress} (${conn.proto})`,
-						detail: { ...conn, exePath },
+						detail: { ...conn, exePath, launch: captureLaunchContext(pid) },
 						sha256,
 						match: sha256 ? signatureDb.lookup(sha256) : null,
 					};
@@ -309,7 +310,7 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 						module: "network",
 						severity: "warning",
 						summary,
-						detail: { ...conn, exePath },
+						detail: { ...conn, exePath, launch: captureLaunchContext(pid) },
 					});
 				}
 			}
@@ -388,7 +389,12 @@ export function createNetworkModule(ctx: ModuleContext): Module {
 						module: "network",
 						severity: "warning",
 						summary: `New listening port: ${listener.proto} ${listener.localAddress} (${listener.process || "unknown process"})`,
-						detail: { ...listener, exePath: listenerExePath },
+						detail: {
+							...listener,
+							exePath: listenerExePath,
+							launch:
+								listenerPid !== null ? captureLaunchContext(listenerPid) : null,
+						},
 					});
 				}
 			}

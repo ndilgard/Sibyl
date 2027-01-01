@@ -21,6 +21,11 @@ function humanizeValue(key: string, value: unknown): string {
 		return `${value.toLocaleString("en-US")} bytes`;
 	}
 	if (value === null || value === undefined) return "—";
+	if (typeof value === "object") {
+		return Object.entries(value)
+			.map(([k, v]) => `${humanizeKey(k).toLowerCase()} ${humanizeValue(k, v)}`)
+			.join(", ");
+	}
 	return String(value);
 }
 
@@ -34,7 +39,8 @@ function humanizeValue(key: string, value: unknown): string {
  */
 export function formatDetailLines(detail: unknown): string[] {
 	if (typeof detail !== "object" || detail === null) return [];
-	const obj = detail as Record<string, unknown>;
+	// `launch` is already shown at the top of the email — see plain-summary.ts.
+	const { launch: _launch, ...obj } = detail as Record<string, unknown>;
 	const { previous, current, ...rest } = obj;
 
 	if (
