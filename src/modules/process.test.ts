@@ -10,6 +10,7 @@ import {
 	noopSignatureDbStore,
 	type SignatureEntry,
 } from "../state/signature-db-store.ts";
+import type { LaunchContext } from "./launch-context.ts";
 import { createNetworkModule } from "./network.ts";
 import { createProcessModule } from "./process.ts";
 import type { ModuleContext } from "./types.ts";
@@ -298,6 +299,9 @@ describe("network scanNow: deleted-binary package-upgrade pre-filter", () => {
 		});
 		expect(alert.severity).toBe("warning");
 		expect(alert.summary).toContain("recent update of the bun package");
+		const { launch } = alert.detail as { launch: LaunchContext };
+		expect(launch.command).toContain("bun-copy -e");
+		expect(launch.startedBy[0]).toContain("bun");
 	}, 20000);
 
 	test("lookup failure -> stays critical", async () => {

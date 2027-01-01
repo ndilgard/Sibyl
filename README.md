@@ -49,7 +49,14 @@ anything not clear-cut enough to page immediately:
   real tool use, not a single-shot classifier: can call `whois_lookup`/`reverse_dns_lookup` on an
   unfamiliar network destination, or `check_package_ownership` (via `dpkg -S`) on a suspicious
   binary path, before deciding. Fail-safe throughout — an API failure or unparseable response is
-  recorded as `unreviewed`, never silently dropped or treated as benign.
+  recorded as `unreviewed`, never silently dropped or treated as benign. An unusable reply is
+  retried once. If the API account itself stops working (no credit, rejected key), it emails a
+  notice at most once a day, then reviews waiting alerts (among the newest 200) once it's fixed.
+
+Process and network findings record how the program was started (`src/modules/launch-context.ts`):
+its command, the parent commands, and the systemd unit. Passwords and keys are hidden by pattern
+before anything is stored or sent; an unusual secret format could still slip through. This only
+explains a finding. It never suppresses one, because a program chooses its own name.
 
 **Only real triggers ever touch disk** — routine scans that find nothing are never persisted, so
 there's no retention/rotation job to maintain. All runtime data (baselines + the alerts database)
@@ -104,6 +111,11 @@ Dashboard: `http://<lan-ip>:8787`, served by `hids-dashboard.service`, password-
 cookie keeps you logged in for 30 days, renewed on every visit. Still plain HTTP, no TLS — a
 deliberate assumption for a single-user home network with no port-forward to the internet; add
 TLS first if that ever changes. Runs independently of `hids.service` — see above.
+
+Every email opens with a plain summary: "Needs a look" or "Probably harmless", what ran, what
+started it, who it contacted, and what to do. Related alerts share one report email; an alarming
+alert is emailed on its own only when no report covering it was sent. Critical findings are still
+emailed immediately, and critical or login findings are always labelled "Needs a look".
 
 Alert emails include a link to the dashboard and, for whitelistable findings (`network`/`fim`/
 `process`), a one-click "Whitelist" link — signed per-alert (`src/web/link-auth.ts`) so it can't

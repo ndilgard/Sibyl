@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Anthropic from "@anthropic-ai/sdk";
 import type { Mailer } from "../alert/email.ts";
 import { AlertRecorder } from "../alert/policy.ts";
 import type { HidsConfig } from "../config.ts";
@@ -21,6 +22,7 @@ import {
 	createSystemToolRunners,
 	createTriageModule,
 	extractRecommendedAction,
+	isAccountProblem,
 	isPlausiblePath,
 	isValidIp,
 	type MessagesLike,
@@ -470,6 +472,147 @@ describe("createTriageModule — scanNow", () => {
 		await mod.scanNow();
 		expect(calls).toBe(0);
 		expect(getVerdictByAlertId(db, alertId)).toBeUndefined();
+	});
+});
+
+describe("createTriageModule — one clear answer per event", () => {
+	const alarming = {
+		verdict: "alarming" as const,
+		reasoning: "- contacts Example API",
+		suggestions: "Check what started it.",
+		summary: "A Python script contacted Example API.",
+	};
+	const report =
+		"VERDICT: benign\nSUMMARY\nYour ticket job ran it. Nothing to do.\n\nTIMELINE\n...\n\nEVIDENCE PER MODULE\n...\n\nNARRATIVE\n...";
+
+	function addPair() {
+		for (const ip of ["203.0.113.5", "203.0.113.6"]) {
+			insertAlert(db, {
+				module: "network",
+				severity: "warning",
+				summary: `new destination ${ip}`,
+				detail: { exePath: "/usr/bin/python3", peerAddress: `${ip}:443` },
+			});
+		}
+	}
+
+	function setUp(client: TriageClient) {
+		const { mailer, sent } = mockMailer();
+		const recorder = new AlertRecorder(db, mailer, 5, 0);
+		const mod = createTriageModule(
+			{ config: { agent: agentConfig() } as HidsConfig, db, recorder },
+			client,
+		);
+		const scan = async () => {
+			await mod.scanNow();
+			await Bun.sleep(20);
+		};
+		return { sent, scan };
+	}
+
+	test("related alarming alerts send one email, and the report sees the earlier reviews", async () => {
+		addPair();
+		let seen = 0;
+		const { sent, scan } = setUp({
+			judge: async () => alarming,
+			generateReport: async (_incident, _alerts, reviews) => {
+				seen = reviews.size;
+				return report;
+			},
+		});
+		await scan();
+		expect(seen).toBe(2);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.subject).toContain("Probably harmless");
+		expect(sent[0]!.body).toStartWith(
+			"Probably harmless: Your ticket job ran it. Nothing to do.",
+		);
+	});
+
+	test("if the report fails, the alarming alerts are still emailed", async () => {
+		addPair();
+		const { sent, scan } = setUp({
+			judge: async () => alarming,
+			generateReport: async () => {
+				throw new Error("no report");
+			},
+		});
+		await scan();
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.body).toContain("A Python script contacted Example API.");
+		expect(sent[0]!.body).toContain("What to do: Check what started it.");
+	});
+
+	test("an unusable reply is tried once more", async () => {
+		const id = insertAlert(db, {
+			module: "network",
+			severity: "warning",
+			summary: "x",
+			detail: {},
+		});
+		let calls = 0;
+		const { scan } = setUp({
+			judge: async () => {
+				if (++calls === 1) throw new Error("cut off");
+				return alarming;
+			},
+			generateReport: async () => report,
+		});
+		await scan();
+		expect(calls).toBe(2);
+		expect(getVerdictByAlertId(db, id)?.verdict).toBe("alarming");
+	});
+
+	test("running out of credit sends one notice, then waiting alerts are reviewed", async () => {
+		addPair();
+		const noCredit = Anthropic.APIError.generate(
+			400,
+			{
+				type: "error",
+				error: {
+					type: "invalid_request_error",
+					message:
+						"Your credit balance is too low to access the Anthropic API.",
+				},
+			},
+			undefined,
+			new Headers(),
+		);
+		expect(isAccountProblem(noCredit)).toBe(true);
+		let paid = false;
+		let calls = 0;
+		const { sent, scan } = setUp({
+			judge: async () => {
+				calls++;
+				if (!paid) throw noCredit;
+				return { ...alarming, verdict: "benign" };
+			},
+			generateReport: async () => report,
+		});
+		await scan();
+		await scan();
+		expect(calls).toBe(2); // one per cycle: stops at the first refusal, never retries it
+		expect(sent).toHaveLength(1);
+		expect(sent[0]!.subject).toBe("HIDS alert: AI reviews have stopped");
+
+		paid = true;
+		await scan();
+		expect(calls).toBe(4);
+		expect(sent).toHaveLength(2);
+		expect(sent[1]!.subject).toContain("Correlation Report");
+	});
+
+	test("ordinary API errors aren't treated as an account problem", () => {
+		const overloaded = Anthropic.APIError.generate(
+			529,
+			undefined,
+			"Overloaded",
+			new Headers(),
+		);
+		expect(isAccountProblem(overloaded)).toBe(false);
+		expect(isAccountProblem(new Error("credit balance is too low"))).toBe(
+			false,
+		);
 	});
 });
 

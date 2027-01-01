@@ -1,6 +1,7 @@
 import { networkInterfaces } from "node:os";
 import type { Incident } from "../state/correlate.ts";
 import {
+	type Alert,
 	type HistoryStore,
 	insertAlert,
 	markEmailed,
@@ -15,6 +16,13 @@ import { getOrCreateLinkSecret, signAlertToken } from "../web/link-auth.ts";
 import { escapeHtml } from "../web/server.ts";
 import { type Mailer, MailerNotConfigured } from "./email.ts";
 import { formatDetailLines } from "./format-detail.ts";
+import {
+	type PlainLine,
+	parseReport,
+	plainAlertLines,
+	plainReportFacts,
+	reportLabel,
+} from "./plain-summary.ts";
 
 /** First non-internal private IPv4 found — used to build links in alert emails that work from
  * other devices on the home network (phone on home wifi), not just this host. Read fresh per
@@ -26,6 +34,14 @@ function lanIp(): string | null {
 		}
 	}
 	return null;
+}
+
+function plainLinesHtml(lines: PlainLine[]): string {
+	const rows = lines.map(
+		({ label, text }) =>
+			`<strong>${escapeHtml(label)}:</strong> ${escapeHtml(text).replace(/\n/g, "<br>")}`,
+	);
+	return `<p>${rows.join("<br>")}</p>`;
 }
 
 export interface Finding {
@@ -44,8 +60,12 @@ export interface Finding {
  * finding, so a burst (e.g. a whole watched directory deleted) doesn't flood the inbox.
  */
 export class AlertRecorder {
-	private pending: { id: string; finding: Finding; aiReasoning?: string }[] =
-		[];
+	private pending: {
+		id: string;
+		finding: Finding;
+		aiReasoning?: string;
+		plain?: { summary?: string; nextStep?: string };
+	}[] = [];
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	// Set on the first item of a batch, cleared on flush. Bounds how long a *sustained* stream of
 	// findings (each one resetting the trailing debounce below) can delay the email — without this,
@@ -124,8 +144,13 @@ export class AlertRecorder {
 	 * critical path so an escalated finding can land in the same email as a simultaneous critical
 	 * one, rather than duplicating the batching logic.
 	 */
-	escalate(alertId: string, finding: Finding, reasoning: string): void {
-		this.pending.push({ id: alertId, finding, aiReasoning: reasoning });
+	escalate(
+		alertId: string,
+		finding: Finding,
+		reasoning: string,
+		plain: { summary?: string; nextStep?: string } = {},
+	): void {
+		this.pending.push({ id: alertId, finding, aiReasoning: reasoning, plain });
 		this.schedule();
 	}
 
@@ -182,7 +207,10 @@ export class AlertRecorder {
 		const body =
 			linkHeader +
 			batch
-				.map(({ id, finding, aiReasoning }) => {
+				.map(({ id, finding, aiReasoning, plain }) => {
+					const plainText = plainAlertLines(finding, plain)
+						.map(({ label, text }) => `${label}: ${text}`)
+						.join("\n");
 					const whitelistLine =
 						secret && WHITELISTABLE_MODULES.includes(finding.module)
 							? `\nWhitelist: http://${ip}:${this.port}/api/whitelist-confirm?id=${id}&token=${signAlertToken(secret, id)}`
@@ -194,7 +222,7 @@ export class AlertRecorder {
 						? `\nAI reasoning:\n${aiReasoning}`
 						: "";
 					const detailLines = formatDetailLines(finding.detail).join("\n");
-					return `[${finding.module}] ${finding.severity.toUpperCase()}: ${finding.summary}\n${detailLines}${reasoningLine}${whitelistLine}`;
+					return `${plainText}\n\nTechnical details\n[${finding.module}] ${finding.severity.toUpperCase()}: ${finding.summary}\n${detailLines}${reasoningLine}${whitelistLine}`;
 				})
 				.join("\n\n---\n\n");
 
@@ -209,7 +237,8 @@ export class AlertRecorder {
 		const htmlBody =
 			linkHeaderHtml +
 			batch
-				.map(({ id, finding, aiReasoning }) => {
+				.map(({ id, finding, aiReasoning, plain }) => {
+					const plainHtml = plainLinesHtml(plainAlertLines(finding, plain));
 					const whitelistHtml =
 						secret && WHITELISTABLE_MODULES.includes(finding.module)
 							? `<p><strong>Whitelist:</strong> <a href="http://${ip}:${this.port}/api/whitelist-confirm?id=${id}&token=${signAlertToken(secret, id)}">Whitelist this</a></p>`
@@ -221,7 +250,7 @@ export class AlertRecorder {
 						.map((line) => escapeHtml(line))
 						.join("<br>");
 					const headerHtml = `<p><strong>[${escapeHtml(finding.module)}] ${finding.severity.toUpperCase()}:</strong> ${escapeHtml(finding.summary)}</p>`;
-					return `${headerHtml}<p>${detailHtml}</p>${reasoningHtml}${whitelistHtml}`;
+					return `${plainHtml}${headerHtml}<p>${detailHtml}</p>${reasoningHtml}${whitelistHtml}`;
 				})
 				.join("<hr>");
 
@@ -274,18 +303,25 @@ export function buildIncidentReportEmail(
 	incident: Incident,
 	report: string,
 	respondConfirmUrl?: string | null,
+	alerts: Alert[] = [],
 ): { subject: string; text: string; html: string } {
-	const subject = `HIDS Correlation Report: ${incident.alertIds.length} related alerts across ${incident.modules.join(" + ")}`;
-	const header = `Modules involved: ${incident.modules.join(", ")}\nWindow: ${incident.windowStart} to ${incident.windowEnd}\n\n`;
+	const { verdict, summary, body } = parseReport(report);
+	const label = reportLabel(verdict, alerts);
+	const plainLines = [
+		{ label, text: summary || "See the report below." },
+		...plainReportFacts(alerts),
+	];
+	const subject = `HIDS Correlation Report: ${label} — ${incident.alertIds.length} related alerts across ${incident.modules.join(" + ")}`;
+	const header = `${plainLines.map((l) => `${l.label}: ${l.text}`).join("\n")}\n\nTechnical details\nModules involved: ${incident.modules.join(", ")}\nWindow: ${incident.windowStart} to ${incident.windowEnd}\n\n`;
 	const respondLine = respondConfirmUrl
 		? `\n\nRecommended response — click to confirm and run it: ${respondConfirmUrl}`
 		: "";
-	const text = header + report + respondLine;
-	const headerHtml = `<p><strong>Modules involved:</strong> ${escapeHtml(incident.modules.join(", "))}<br><strong>Window:</strong> ${escapeHtml(incident.windowStart)} to ${escapeHtml(incident.windowEnd)}</p>`;
+	const text = header + body + respondLine;
+	const headerHtml = `${plainLinesHtml(plainLines)}<p><strong>Modules involved:</strong> ${escapeHtml(incident.modules.join(", "))}<br><strong>Window:</strong> ${escapeHtml(incident.windowStart)} to ${escapeHtml(incident.windowEnd)}</p>`;
 	const respondHtml = respondConfirmUrl
 		? `<p><strong>Recommended response:</strong> <a href="${respondConfirmUrl}">Review and confirm</a></p>`
 		: "";
-	const html = `${headerHtml}<p>${escapeHtml(report).replace(/\n/g, "<br>")}</p>${respondHtml}`;
+	const html = `${headerHtml}<p>${escapeHtml(body).replace(/\n/g, "<br>")}</p>${respondHtml}`;
 	return { subject, text, html };
 }
 

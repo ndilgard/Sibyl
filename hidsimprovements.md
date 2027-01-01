@@ -274,6 +274,20 @@ scoped. Known gaps:
   startup and name whatever is missing.
 - **Testing:** CI only runs on Ubuntu. Add Arch and Fedora containers so support is proven.
 
+## 14. Alerts that explain themselves — BUILT 2027-01-01
+
+Prompted by two "python is connecting to AWS" alerts that turned out to be a
+scheduled job calling a web API. The alerts didn't say what started Python, and the single-alert review and
+the correlation report disagreed. Of 1,083 reviews since 2026-12-01, 715 had failed: 412 from an
+empty API balance that nobody was told about, and about 280 from cut-off replies.
+
+- Findings record the command, its parents and its service the moment they fire, secrets hidden.
+- Reply limit raised from 800/1500 to 16,000 tokens (it includes the model's thinking), one retry,
+  and an email when the API account stops working.
+- The report sees the earlier reviews and must explain any disagreement; one email per event.
+- Every email starts with a plain summary.
+- `inspect_live_system_state` listed the oldest processes while claiming the newest; fixed.
+
 ## Other ideas raised in passing (not yet scoped)
 
 - Rootkit / hidden-process detection (kernel module loading, process list discrepancies)
